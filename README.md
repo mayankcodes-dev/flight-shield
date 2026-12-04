@@ -254,11 +254,15 @@ export function recordCache(result) {
 
 // At the call site:
 // recordFlight(await singleFlight.doWithMeta(key, load));
-// recordCache(await shield.getOrSetWithMeta(key, load, { ttlMs: 60_000 }));
+// recordCache(await shield.getOrSetWithMeta(key, load, {
+//   ttlMs: 60_000,
+//   onCacheError: (error, operation) => console.warn('Cache operation failed', operation, error),
+// }));
 ```
 
-A refresh on a `fresh` read is an early XFetch refresh. A refresh on a `stale`
-read is stale-while-revalidate. Two callers sharing one flight each observe a
+Providing `onCacheError` lets the read return a value after a cache failure so
+`recordCache` can count the fallback. A refresh on a `fresh` read is an early XFetch refresh.
+A refresh on a `stale` read is stale-while-revalidate. Two callers sharing one flight each observe a
 flight size of two. Keep cache keys and user IDs out of the metric labels.
 
 </details>
