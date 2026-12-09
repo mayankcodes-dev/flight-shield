@@ -322,6 +322,7 @@ describe('BatchFlight', () => {
   });
 
   it('tracks pendingCount and flushes immediately with flush()', async () => {
+    vi.useFakeTimers();
     const batches: number[][] = [];
     const batch = new BatchFlight<number, string>(
       async (keys) => {
@@ -339,14 +340,19 @@ describe('BatchFlight', () => {
     const p2 = batch.load(2);
     const p2Dup = batch.load(2);
     expect(batch.pendingCount).toBe(2);
+    expect(vi.getTimerCount()).toBe(1);
 
     batch.flush();
     expect(batch.pendingCount).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
     await expect(Promise.all([p1, p2, p2Dup])).resolves.toEqual(['val:1', 'val:2', 'val:2']);
+
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(batches).toEqual([[1, 2]]);
   });
 
   it('clear() cancels active timer, rejects pending waiters, and returns cleared count', async () => {
+    vi.useFakeTimers();
     let called = false;
     const batch = new BatchFlight<number, string>(
       async (keys) => {
@@ -361,14 +367,57 @@ describe('BatchFlight', () => {
     const p1 = batch.load(1);
     const p2 = batch.load(2);
     expect(batch.pendingCount).toBe(2);
+    expect(vi.getTimerCount()).toBe(1);
 
     const reason = new Error('shutting down');
     expect(batch.clear(reason)).toBe(2);
     expect(batch.pendingCount).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
 
     await expect(p1).rejects.toBe(reason);
     await expect(p2).rejects.toBe(reason);
+
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(called).toBe(false);
+  });
+
+  it('clear(reason) rejects active loadMany() callers', async () => {
+    const batch = new BatchFlight<number, string>(
+      async (keys) => keys.map((k) => `val:${k}`),
+      { maxWindowMs: 5_000 },
+    );
+
+    const pMany = batch.loadMany([1, 2, 1]);
+    expect(batch.pendingCount).toBe(2);
+
+    const reason = new Error('aborted');
+    expect(batch.clear(reason)).toBe(2);
+    expect(batch.pendingCount).toBe(0);
+
+    await expect(pMany).rejects.toBe(reason);
+  });
+
+  it('load() works cleanly after clear()', async () => {
+    vi.useFakeTimers();
+    const batches: number[][] = [];
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        batches.push([...keys]);
+        return keys.map((k) => `val:${k}`);
+      },
+      { maxWindowMs: 50 },
+    );
+
+    const aborted = batch.load(1);
+    const reason = new Error('reset');
+    expect(batch.clear(reason)).toBe(1);
+    await expect(aborted).rejects.toBe(reason);
+
+    const next = batch.load(2);
+    expect(batch.pendingCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(next).resolves.toBe('val:2');
+    expect(batches).toEqual([[2]]);
   });
 });
 

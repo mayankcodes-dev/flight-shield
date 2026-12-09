@@ -368,6 +368,9 @@ class BatchFlight<K, V> {
 
   load(key: K): Promise<V>;
   loadMany(keys: readonly K[]): Promise<Array<V | Error>>;
+  readonly pendingCount: number;
+  flush(): void;              // triggers batch without awaiting batchFn; callers still await load()/loadMany()
+  clear(reason?: unknown): number; // cancels timer, rejects queued waiters, returns deduplicated queued key count
 }
 ```
 
@@ -378,7 +381,7 @@ class BatchFlight<K, V> {
 3. **Map response matching**: When `batchFn` returns a `Map` (or `ReadonlyMap`), keys are indexed through `keySerializer` (default `serializeKey`), so equivalent object keys still match across serialization boundaries. Missing keys reject or return per-item `Error`s rather than throwing across sibling keys.
 4. **Per-item errors**: Values in `Array` or `Map` that are `instanceof Error` reject only that key in `.load()`, and resolve as `Error` instances at the corresponding index in `.loadMany()`.
 5. **Empty input**: `loadMany([])` resolves immediately to `[]` without starting a flush timer or calling `batchFn`.
-6. **Batch timer**: Flush timers call `.unref()` so idle batches do not hold the Node.js event loop open.
+6. **Batch timer & lifecycle**: Flush timers call `.unref()` so idle batches do not hold the Node.js event loop open. `flush()` dispatches the queued batch immediately without awaiting `batchFn` completion (callers still await their `load()` / `loadMany()` promises). `clear(reason?)` cancels the pending timer, rejects queued waiters, and returns the deduplicated unique-key count for queued entries only (it does not abort an already-running `batchFn`).
 
 ### Safe SQL `WHERE id IN (...)` / `ANY($1)` pattern
 

@@ -103,6 +103,9 @@ const userLoader = new BatchFlight<number, User>(
 
 const user = await userLoader.load(userId);
 const results = await userLoader.loadMany([1, 2, 3]); // Array<User | Error>
+userLoader.pendingCount; // deduplicated keys currently queued
+userLoader.flush();      // triggers batch without awaiting batchFn; callers still await load()/loadMany()
+userLoader.clear();      // rejects queued waiters, returns deduplicated queued key count (does not abort running batchFn)
 ```
 
 ## Exported TypeScript Contracts
@@ -161,6 +164,14 @@ interface BatchOptions<K> {
   maxWindowMs?: number;
   keySerializer?: (key: K) => string;
   timeoutMs?: number;
+}
+
+declare class BatchFlight<K, V> {
+  readonly pendingCount: number;
+  load(key: K): Promise<V>;
+  loadMany(keys: readonly K[]): Promise<Array<V | Error>>;
+  flush(): void;
+  clear(reason?: unknown): number;
 }
 ```
 
