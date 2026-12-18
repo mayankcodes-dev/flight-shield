@@ -22,8 +22,10 @@ npm test
 ## Rules
 
 - **Tests are required.** Every bug fix must include a regression test named
-  after the specific behaviour it proves. Every new feature must include tests
-  covering the happy path and at least one edge case.
+  after the specific behaviour it proves. Every new feature or module change
+  must include **unit tests** under `test/unit/` (covering happy path,
+  validation bounds, and edge cases) and **integration tests** under
+  `test/integration/` when spanning modules, HTTP/cache adapters, or exports.
 - **No new runtime dependencies.** flight-shield is intentionally
   zero-dependency. Dev dependencies are fine.
 - **TypeScript only.** All source lives in `src/`. Do not edit `dist/`.
@@ -32,15 +34,18 @@ npm test
 ## Running checks
 
 ```sh
-npm test                # vitest regression suite
-npm run build           # tsup — ESM + CJS + DTS
-npm run check:exports   # publint export correctness
-npm run check:types     # publint + @arethetypeswrong/cli tarball check
-npm run bench           # mitata benchmarks
+npm run typecheck        # strict tsc check across src/, test/, and configs
+npm run build            # tsup — ESM + CJS + DTS
+npm run test:unit        # unit tests per source module (test/unit/)
+npm run test:integration # cross-module, HTTP, Redis, dist, and examples (test/integration/)
+npm run test:coverage    # unified suite with V8 coverage thresholds enforced
+npm run check:exports    # publint export correctness
+npm run check:types      # publint + @arethetypeswrong/cli tarball check
+npm run bench            # mitata benchmarks
 ```
 
 All checks must pass before a PR is merged. The `prepublishOnly` script runs
-`build`, `test`, and `check:exports` automatically on `npm publish`.
+`typecheck`, `build`, `test`, and `check:exports` automatically on `npm publish`.
 
 ## Commit style
 

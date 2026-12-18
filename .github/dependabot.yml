@@ -5,9 +5,28 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # TypeScript 7 removes the CJS Compiler API required by tsup's DTS bundler.
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
+      # tsup 9+ drops Node 20 engine compatibility while flight-shield supports Node >=20.
+      - dependency-name: tsup
+        update-types:
+          - version-update:semver-major
+    groups:
+      dev-dependencies:
+        dependency-type: development
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - '*'

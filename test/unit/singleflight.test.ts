@@ -1,0 +1,311 @@
+import { describe, expect, it, vi } from 'vitest';
+import { defaultSingleFlight, singleFlight, SingleFlight } from '../../src/singleflight.js';
+
+describe('SingleFlight', () => {
+  it('exposes process-wide default singleton aliases and reuses globalThis across module reloads', async () => {
+    expect(singleFlight).toBe(defaultSingleFlight);
+    expect(defaultSingleFlight).toBeInstanceOf(SingleFlight);
+    const key = Symbol.for('flight-shield.default');
+    expect((globalThis as Record<symbol, unknown>)[key]).toBe(defaultSingleFlight);
+
+    vi.resetModules();
+    const reloaded = await import('../../src/singleflight.js');
+    expect(reloaded.defaultSingleFlight).toBe(defaultSingleFlight);
+    expect(reloaded.singleFlight).toBe(singleFlight);
+  });
+
+  it('validates timeoutMs and maxFlightWindowMs bounds', () => {
+    const sf = new SingleFlight();
+    expect(() => sf.do('bad-timeout', async () => 'x', { timeoutMs: -1 })).toThrow(RangeError);
+    expect(() => sf.do('bad-timeout', async () => 'x', { timeoutMs: Number.NaN })).toThrow(RangeError);
+    expect(() => sf.do('bad-window', async () => 'x', { maxFlightWindowMs: Number.POSITIVE_INFINITY })).toThrow(RangeError);
+  });
+
+  it('reports shared: false and coalescedCount: 1 for solo calls', async () => {
+    const sf = new SingleFlight();
+    const res = await sf.doWithMeta('solo', async () => 'single');
+    expect(res).toEqual({
+      value: 'single',
+      shared: false,
+      coalescedCount: 1,
+    });
+    expect(sf.inFlightCount).toBe(0);
+  });
+
+  it('coalesces concurrent calls and reports shared metadata', async () => {
+    const sf = new SingleFlight();
+    let executions = 0;
+
+    const calls = Array.from({ length: 100 }, () =>
+      sf.doWithMeta('user:1', async () => {
+        executions += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { userId: 'user:1' };
+      }),
+    );
+
+    const results = await Promise.all(calls);
+
+    expect(executions).toBe(1);
+    expect(results.every((result) => result.shared)).toBe(true);
+    expect(results.every((result) => result.coalescedCount === 100)).toBe(true);
+    expect(results.every((result) => result.value.userId === 'user:1')).toBe(true);
+    expect(sf.inFlightCount).toBe(0);
+  });
+
+  it('propagates synchronous and async errors, evicts the key, and permits fresh calls', async () => {
+    const sf = new SingleFlight();
+    const failure = new Error('upstream failed');
+    let shouldFail = true;
+
+    const fn = async (): Promise<string> => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (shouldFail) {
+        throw failure;
+      }
+      return 'recovered';
+    };
+
+    const waitingCalls = await Promise.allSettled([
+      sf.do('failure', fn),
+      sf.do('failure', fn),
+      sf.do('failure', fn),
+    ]);
+
+    expect(waitingCalls.every((result) => result.status === 'rejected' && result.reason === failure)).toBe(true);
+    expect(sf.inFlightCount).toBe(0);
+
+    shouldFail = false;
+    await expect(sf.do('failure', fn)).resolves.toBe('recovered');
+
+    // Also verifies synchronous throws inside fn reject cleanly and evict the key
+    await expect(
+      sf.do('sync-throw', () => {
+        throw new Error('sync boom');
+      }),
+    ).rejects.toThrow('sync boom');
+    expect(sf.inFlightCount).toBe(0);
+  });
+
+  it('aborts timed out work and frees the key', async () => {
+    const sf = new SingleFlight();
+    let aborted = false;
+
+    const pending = sf.do(
+      'hung',
+      async (signal) => {
+        signal.addEventListener('abort', () => {
+          aborted = true;
+        });
+        return new Promise<string>(() => {});
+      },
+      { timeoutMs: 25 },
+    );
+
+    await expect(pending).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(aborted).toBe(true);
+    expect(sf.inFlightCount).toBe(0);
+  });
+
+  it('isolates references when clone is true or custom function, and handles non-cloneable values', async () => {
+    const sf = new SingleFlight();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const fn = async () => {
+      await gate;
+      return { nested: { value: 1 } };
+    };
+
+    const first = sf.do('clone', fn, { clone: true });
+    const second = sf.do('clone', fn, { clone: true });
+    release();
+
+    const [firstValue, secondValue] = await Promise.all([first, second]);
+    firstValue.nested.value = 99;
+    expect(secondValue.nested.value).toBe(1);
+
+    const nonCloneable = await sf.do(
+      'fn-value',
+      async () => ({
+        name: 'test',
+        helper: () => 42,
+        sym: Symbol('private'),
+      }),
+      { clone: true },
+    );
+    expect(nonCloneable.name).toBe('test');
+
+    const custom = await sf.do(
+      'custom-clone',
+      async () => ({ items: [1, 2] }),
+      { clone: (v) => ({ items: [...v.items, 3] }) },
+    );
+    expect(custom.items).toEqual([1, 2, 3]);
+  });
+
+  it('forget() returns false for absent keys, evicts without aborting, and avoids ABA races', async () => {
+    const sf = new SingleFlight();
+    expect(sf.forget('nonexistent')).toBe(false);
+
+    let releaseA!: (value: string) => void;
+    let releaseB!: (value: string) => void;
+    const gateA = new Promise<string>((resolve) => { releaseA = resolve; });
+    const gateB = new Promise<string>((resolve) => { releaseB = resolve; });
+
+    const flightA1 = sf.do('shared-key', async () => gateA);
+    const flightA2 = sf.do('shared-key', async () => gateA);
+    expect(sf.inFlightCount).toBe(1);
+
+    expect(sf.forget('shared-key')).toBe(true);
+    expect(sf.inFlightCount).toBe(0);
+
+    const flightB = sf.do('shared-key', async () => gateB);
+    expect(sf.inFlightCount).toBe(1);
+
+    releaseA('result-a');
+    await expect(Promise.all([flightA1, flightA2])).resolves.toEqual(['result-a', 'result-a']);
+    // Flight A settlement must not delete Flight B from inflight map
+    expect(sf.inFlightCount).toBe(1);
+
+    releaseB('result-b');
+    await expect(flightB).resolves.toBe('result-b');
+    expect(sf.inFlightCount).toBe(0);
+  });
+
+  it('abort() returns false for absent keys, hard-cancels waiters, and skips unstarted fn synchronously', async () => {
+    const sf = new SingleFlight();
+    expect(sf.abort('missing')).toBe(false);
+
+    const caller1 = sf.do('abort-me', async () => new Promise<string>(() => {}));
+    const caller2 = sf.do('abort-me', async () => new Promise<string>(() => {}));
+    expect(sf.abort('abort-me')).toBe(true);
+    const settled = await Promise.allSettled([caller1, caller2]);
+    expect(settled.every((r) => r.status === 'rejected')).toBe(true);
+    expect(sf.inFlightCount).toBe(0);
+
+    let invoked = false;
+    const earlyPending = sf.do('early-abort', async () => {
+      invoked = true;
+      return 'never';
+    });
+    expect(sf.abort('early-abort')).toBe(true);
+    await expect(earlyPending).rejects.toThrow('Flight aborted: early-abort');
+    await Promise.resolve();
+    expect(invoked).toBe(false);
+  });
+
+  it('wrap() preserves this context, distinguishes args length, and converts sync keyFn throws', async () => {
+    const sf = new SingleFlight();
+
+    class UserService {
+      dbName = 'production';
+      async getUser(id: string): Promise<string> {
+        return `${this.dbName}:user:${id}`;
+      }
+    }
+
+    const service = new UserService();
+    const wrappedMethod = sf.wrap(service.getUser, {
+      keyFn: (id) => `user:${id}`,
+    });
+    await expect(wrappedMethod.call(service, '42')).resolves.toBe('production:user:42');
+
+    let callCount = 0;
+    const fn = sf.wrap(async (...args: unknown[]) => {
+      callCount += 1;
+      return args.length;
+    });
+
+    const [zeroArgs, oneArg] = await Promise.all([fn(), fn(undefined)]);
+    expect(zeroArgs).toBe(0);
+    expect(oneArg).toBe(1);
+    expect(callCount).toBe(2);
+
+    const throwingFn = sf.wrap(async (id: string) => id, {
+      keyFn: () => {
+        throw new Error('invalid key');
+      },
+    });
+    await expect(throwingFn('42')).rejects.toThrow('invalid key');
+    expect(sf.inFlightCount).toBe(0);
+  });
+
+  it('keeps timeoutMs active after maxFlightWindowMs evicts the key', async () => {
+    const sf = new SingleFlight();
+    let aborted = false;
+
+    const first = sf.do(
+      'window-timeout',
+      (signal) =>
+        new Promise<string>(() => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+          });
+        }),
+      { maxFlightWindowMs: 15, timeoutMs: 50 },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(sf.inFlightCount).toBe(0);
+
+    await expect(sf.do('window-timeout', async () => 'fresh-flight')).resolves.toBe('fresh-flight');
+    await expect(first).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(aborted).toBe(true);
+  });
+
+  it('supports per-caller AbortSignal (pre-aborted and mid-flight) without cancelling shared flight or emitting MaxListeners warnings', async () => {
+    const sf = new SingleFlight();
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('client disconnected'));
+    let invoked = false;
+    await expect(
+      sf.do('pre-aborted', async () => {
+        invoked = true;
+        return 'ok';
+      }, { signal: preAborted.signal }),
+    ).rejects.toThrow('client disconnected');
+    expect(invoked).toBe(false);
+
+    const preAbortedDefaultReason = new AbortController();
+    preAbortedDefaultReason.abort();
+    await expect(
+      sf.do('pre-aborted-default', async () => 'ok', { signal: preAbortedDefaultReason.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    const warningSpy = vi.spyOn(process, 'emitWarning');
+    let release!: (v: string) => void;
+    const gate = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    let flightAborted = false;
+
+    const ac1 = new AbortController();
+    const caller1 = sf.do(
+      'shared-caller-signal',
+      (signal) => {
+        signal.addEventListener('abort', () => {
+          flightAborted = true;
+        });
+        return gate;
+      },
+      { signal: ac1.signal },
+    );
+    const otherCallers = Array.from({ length: 15 }, () => {
+      const ac = new AbortController();
+      return sf.do('shared-caller-signal', () => gate, { signal: ac.signal });
+    });
+
+    ac1.abort(new Error('caller-1-cancelled'));
+    await expect(caller1).rejects.toThrow('caller-1-cancelled');
+    expect(flightAborted).toBe(false);
+
+    release('shared-success');
+    const results = await Promise.all(otherCallers);
+    expect(results.every((v) => v === 'shared-success')).toBe(true);
+    expect(warningSpy).not.toHaveBeenCalled();
+  });
+});

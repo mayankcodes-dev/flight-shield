@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createRedisAdapter, StampedeShield } from '../src/index.js';
+import { createRedisAdapter, StampedeShield } from '../../src/index.js';
 
 describe('createRedisAdapter', () => {
   it('auto-detects node-redis clients and preserves pxMs = ttlMs + staleTtlMs', async () => {
@@ -35,7 +35,7 @@ describe('createRedisAdapter', () => {
     expect(rawPurged.value).toEqual({ name: 'Ada' });
   });
 
-  it('auto-detects ioredis clients when status is a string', async () => {
+  it('auto-detects ioredis clients when status is a string (standalone or cluster)', async () => {
     const calls: unknown[][] = [];
     const store = new Map<string, string>();
     const ioRedisMock = {
@@ -66,7 +66,7 @@ describe('createRedisAdapter', () => {
     expect(await adapter.get('k1')).toBeUndefined();
   });
 
-  it('supports upstash mode (auto-parsed JSON and lowercase px) and deletes when pxMs <= 0', async () => {
+  it('supports upstash mode (pre-parsed objects and lowercase px) and deletes when pxMs <= 0 or NaN', async () => {
     const store = new Map<string, { value: unknown; px?: number }>();
     const upstashMock = {
       async get<T>(key: string): Promise<T | null> {
@@ -92,5 +92,49 @@ describe('createRedisAdapter', () => {
 
     await adapter.set('n', { value: 42, deltaMs: 1, expiry: 10, staleExpiry: 20 }, 0);
     expect(await adapter.get('n')).toBeUndefined();
+
+    await adapter.set('n', { value: 42, deltaMs: 1, expiry: 10, staleExpiry: 20 }, Number.NaN);
+    expect(await adapter.get('n')).toBeUndefined();
+  });
+
+  it('supports explicit mode override and custom serialize/deserialize functions', async () => {
+    const store = new Map<string, string>();
+    const customClient = {
+      status: 'ignored-because-explicit-mode',
+      async get(key: string) {
+        return store.get(key) ?? null;
+      },
+      async set(key: string, value: string, options?: { PX?: number }) {
+        store.set(key, `${options?.PX}:${value}`);
+        return 'OK';
+      },
+      async del(key: string) {
+        return store.delete(key) ? 1 : 0;
+      },
+    };
+
+    const adapter = createRedisAdapter<bigint>(customClient, {
+      mode: 'node-redis',
+      prefix: 'v2:',
+      serialize: (env) => JSON.stringify({ ...env, value: env.value.toString() }),
+      deserialize: (raw) => {
+        const idx = raw.indexOf(':');
+        const parsed = JSON.parse(raw.slice(idx + 1)) as {
+          value: string;
+          deltaMs: number;
+          expiry: number;
+          staleExpiry: number;
+        };
+        return { ...parsed, value: BigInt(parsed.value) };
+      },
+    });
+
+    await adapter.set(
+      'id',
+      { value: 9007199254740999n, deltaMs: 2, expiry: 50, staleExpiry: 100 },
+      250,
+    );
+    expect(store.has('v2:id')).toBe(true);
+    expect((await adapter.get('id'))?.value).toBe(9007199254740999n);
   });
 });

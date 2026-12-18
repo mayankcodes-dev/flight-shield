@@ -3,12 +3,14 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "types": ["node"],
     "strict": true,
     "skipLibCheck": true
   },
   "include": [
     "src",
     "test",
-    "tsup.config.ts"
+    "tsup.config.ts",
+    "vitest.config.ts"
   ]
 }

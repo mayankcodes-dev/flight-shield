@@ -623,11 +623,14 @@ Note on burst wall-clock time: coalesced callers share a single I/O round-trip (
 
 ```sh
 npm install
-npm test              # regression tests via vitest
-npm run build         # ESM + CJS + .d.ts / .d.cts via tsup
-npm run check:exports # publint validation
-npm run check:types   # publint + @arethetypeswrong/cli tarball check
-npm run bench         # build + mitata coalescing benchmark
+npm run typecheck        # strict tsc check across src/, test/, and configs
+npm run build            # ESM + CJS + .d.ts / .d.cts via tsup
+npm run test:unit        # per-module unit tests under test/unit/
+npm run test:integration # cross-module HTTP, Redis, batch, and dist integration tests
+npm run test:coverage    # unified unit + integration suite with V8 coverage gates
+npm run check:exports    # publint validation
+npm run check:types      # publint + @arethetypeswrong/cli tarball check
+npm run bench            # build + mitata coalescing benchmark
 ```
 
 </details>

@@ -75,15 +75,20 @@
   ],
   "scripts": {
     "build": "tsup",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:coverage": "vitest run --coverage",
     "bench": "npm run build && node benchmarks/coalesce.bench.mjs",
     "check:exports": "npx publint --pack false",
     "check:types": "node scripts/check-exports.mjs",
-    "prepublishOnly": "npm run build && npm run test && npm run check:exports"
+    "prepublishOnly": "npm run typecheck && npm run build && npm run test && npm run check:exports"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
     "@types/node": "^26.6.6",
+    "@vitest/coverage-v8": "^5.1.2",
     "mitata": "^1.0.34",
     "publint": "^0.3.25",
     "tsup": "^8.5.1",
