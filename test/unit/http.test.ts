@@ -111,6 +111,26 @@ describe('flight-shield/http unit tests', () => {
     expect(hits).toBe(3);
   });
 
+  it.each([undefined, '', 'text/plain; charset=iso-8859-1', 'text/plain; Charset = "UTF-16LE"'])(
+    'preserves response bytes on cache miss and hit for Content-Type %j',
+    async (contentType) => {
+      const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+      const bytes = new Uint8Array([0xff, 0xfe, 0x00, 0x80]);
+      const headers = new Headers();
+      if (contentType !== undefined) headers.set('content-type', contentType);
+      const handler = withWebShield(shield, async () => new Response(bytes, { headers }), {
+        ttlMs: 5_000,
+        beta: 0,
+      });
+
+      for (const status of ['MISS', 'FRESH']) {
+        const response = await handler(new Request('https://example.com/blob'));
+        expect(response.headers.get('x-cache')).toBe(status);
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+      }
+    },
+  );
+
   it('handles binary payloads (>8KB), HEAD/204 null-body statuses, non-cacheable responses, private/no-store headers, and custom keys', async () => {
     const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
 

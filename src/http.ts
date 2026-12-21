@@ -208,10 +208,15 @@ function defaultShouldCacheResponse(response: Response): boolean {
 }
 
 function isTextContentType(contentType: string): boolean {
-  if (contentType === '') {
-    return true;
+  const [mediaType, ...parameters] = contentType.split(';');
+  const lower = mediaType?.trim().toLowerCase() ?? '';
+  // Response.text() always decodes as UTF-8, regardless of the declared charset.
+  for (const parameter of parameters) {
+    const charset = /^\s*charset\s*=\s*(.*)$/i.exec(parameter);
+    if (charset && !/^(?:utf-?8|"utf-?8")$/i.test(charset[1]!.trim())) {
+      return false;
+    }
   }
-  const lower = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
   return (
     lower.startsWith('text/') ||
     lower === 'application/json' ||
