@@ -12,6 +12,10 @@ const DIST_ESM = resolve(ROOT, 'dist/index.js');
 const DIST_CJS = resolve(ROOT, 'dist/index.cjs');
 const DIST_DTS = resolve(ROOT, 'dist/index.d.ts');
 const DIST_DCTS = resolve(ROOT, 'dist/index.d.cts');
+const DIST_HTTP_ESM = resolve(ROOT, 'dist/http.js');
+const DIST_HTTP_CJS = resolve(ROOT, 'dist/http.cjs');
+const DIST_HTTP_DTS = resolve(ROOT, 'dist/http.d.ts');
+const DIST_HTTP_DCTS = resolve(ROOT, 'dist/http.d.cts');
 
 function newestMtimeMs(dir: string): number {
   let max = 0;
@@ -30,6 +34,10 @@ describe('integration: built ESM/CJS package, examples, and event-loop lifecycle
       !existsSync(DIST_CJS) ||
       !existsSync(DIST_DTS) ||
       !existsSync(DIST_DCTS) ||
+      !existsSync(DIST_HTTP_ESM) ||
+      !existsSync(DIST_HTTP_CJS) ||
+      !existsSync(DIST_HTTP_DTS) ||
+      !existsSync(DIST_HTTP_DCTS) ||
       newestMtimeMs(resolve(ROOT, 'src')) > statSync(DIST_ESM).mtimeMs;
 
     if (needsBuild) {
@@ -69,6 +77,20 @@ describe('integration: built ESM/CJS package, examples, and event-loop lifecycle
     // Dual-package globalThis singleton check
     expect(esm.defaultSingleFlight).toBe(cjs.defaultSingleFlight);
     expect(esm.singleFlight).toBe(cjs.singleFlight);
+
+    const httpEsm = (await import(pathToFileURL(DIST_HTTP_ESM).href)) as Record<string, unknown>;
+    const httpCjs = require(DIST_HTTP_CJS) as Record<string, unknown>;
+    for (const key of [
+      'createHttpShield',
+      'defaultHttpKey',
+      'withExpressShield',
+      'withFastifyShield',
+      'withHonoShield',
+      'withWebShield',
+    ]) {
+      expect(httpEsm[key], `Missing HTTP ESM export: ${key}`).toBeDefined();
+      expect(httpCjs[key], `Missing HTTP CJS export: ${key}`).toBeDefined();
+    }
   });
 
   it('executes every runnable example script cleanly against built package', async () => {

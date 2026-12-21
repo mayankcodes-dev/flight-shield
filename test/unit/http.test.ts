@@ -1,0 +1,373 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createRedisAdapter,
+  MemoryCacheAdapter,
+  StampedeShield,
+  type CacheAdapter,
+} from '../../src/index.js';
+import {
+  createHttpShield,
+  defaultHttpKey,
+  withExpressShield,
+  withFastifyShield,
+  withHonoShield,
+  withWebShield,
+  type CachedResponseSnapshot,
+  type ExpressResponseLike,
+  type FastifyReplyLike,
+  type HonoContextLike,
+} from '../../src/http.js';
+
+describe('flight-shield/http unit tests', () => {
+  it('canonicalizes query parameters and method in defaultHttpKey()', () => {
+    const a = new Request('https://api.example.com/items?b=2&a=1&a=0');
+    const b = new Request('https://api.example.com/items?a=0&b=2&a=1');
+    const head = new Request('https://api.example.com/items?a=0&a=1&b=2', { method: 'HEAD' });
+    const other = new Request('https://api.example.com/items?a=0&a=1&b=3');
+
+    expect(defaultHttpKey(a)).toBe('GET:https://api.example.com/items?a=0&a=1&b=2');
+    expect(defaultHttpKey(a)).toBe(defaultHttpKey(b));
+    expect(defaultHttpKey(head)).not.toBe(defaultHttpKey(a));
+    expect(defaultHttpKey(other)).not.toBe(defaultHttpKey(a));
+  });
+
+  it('withWebShield caches JSON snapshots, coalesces concurrent callers, clones fresh Responses, strips set-cookie, and detects waitUntil', async () => {
+    const redisStore = new Map<string, string>();
+    const redis = {
+      async get(k: string) { return redisStore.get(k) ?? null; },
+      async set(k: string, v: string) { redisStore.set(k, v); return 'OK'; },
+      async del(k: string) { return redisStore.delete(k) ? 1 : 0; },
+    };
+    const shield = new StampedeShield<CachedResponseSnapshot>(
+      createRedisAdapter(redis, { prefix: 'http:' }),
+    );
+
+    let hits = 0;
+    const waitUntilCalls: Array<Promise<unknown>> = [];
+    const ctx = {
+      waitUntil(promise: Promise<unknown>) {
+        waitUntilCalls.push(promise);
+      },
+    };
+
+    const handler = withWebShield(
+      shield,
+      async (_req: Request, _env: { name: string }, _ctx: typeof ctx) => {
+        hits += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return Response.json(
+          { count: hits },
+          {
+            headers: {
+              'set-cookie': 'sid=secret',
+              'cache-control': 'public, max-age=30',
+              'x-custom': 'ok',
+            },
+          },
+        );
+      },
+      { ttlMs: 5_000, staleTtlMs: 10_000, beta: 0, debugHeaders: true },
+    );
+
+    // Concurrent cold misses share 1 execution and every caller can read its own body!
+    const [r1, r2] = await Promise.all([
+      handler(new Request('https://edge.dev/stats?z=1&a=2'), { name: 'prod' }, ctx),
+      handler(new Request('https://edge.dev/stats?a=2&z=1'), { name: 'prod' }, ctx),
+    ]);
+    expect(hits).toBe(1);
+    expect(r1.headers.get('x-cache')).toBe('MISS');
+    expect(r1.headers.get('x-flight-shared')).toBe('true');
+    expect(r1.headers.get('x-flight-coalesced')).toBe('2');
+    expect(r1.headers.get('set-cookie')).toBeNull();
+    expect(r1.headers.get('x-custom')).toBe('ok');
+    expect(await r1.json()).toEqual({ count: 1 });
+    expect(await r2.json()).toEqual({ count: 1 });
+
+    // Fresh cache hit
+    const r3 = await handler(new Request('https://edge.dev/stats?a=2&z=1'), { name: 'prod' }, ctx);
+    expect(r3.headers.get('x-cache')).toBe('FRESH');
+    expect(hits).toBe(1);
+
+    // softPurge triggers stale serve + auto-wired waitUntil from ExecutionContext
+    await shield.softPurge('GET:https://edge.dev/stats?a=2&z=1');
+    const r4 = await handler(new Request('https://edge.dev/stats?a=2&z=1'), { name: 'prod' }, ctx);
+    expect(r4.headers.get('x-cache')).toBe('STALE');
+    expect(r4.headers.get('x-cache-revalidated')).toBe('true');
+    expect(await r4.json()).toEqual({ count: 1 });
+    expect(waitUntilCalls).toHaveLength(1);
+    await Promise.all(waitUntilCalls);
+
+    const r5 = await handler(new Request('https://edge.dev/stats?a=2&z=1'), { name: 'prod' }, ctx);
+    expect(r5.headers.get('x-cache')).toBe('FRESH');
+    expect(await r5.json()).toEqual({ count: 2 });
+
+    // Non-GET requests bypass caching completely
+    const postRes = await handler(
+      new Request('https://edge.dev/stats', { method: 'POST' }),
+      { name: 'prod' },
+      ctx,
+    );
+    expect(postRes.headers.get('x-cache')).toBeNull();
+    expect(hits).toBe(3);
+  });
+
+  it('handles binary payloads (>8KB), HEAD/204 null-body statuses, non-cacheable responses, private/no-store headers, and custom keys', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+
+    // 1. Binary round-trip larger than 8,192 chunk size
+    const binaryPayload = new Uint8Array(12_345);
+    for (let i = 0; i < binaryPayload.length; i += 1) {
+      binaryPayload[i] = i % 256;
+    }
+    const binHandler = withWebShield(
+      shield,
+      async () =>
+        new Response(binaryPayload, {
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-encoding': 'gzip',
+            'content-length': '999',
+          },
+        }),
+      { key: 'bin:asset', ttlMs: 5_000, beta: 0 },
+    );
+
+    const b1 = await binHandler(new Request('https://example.com/a'));
+    const b2 = await binHandler(new Request('https://example.com/b'));
+    expect(b1.headers.get('x-cache')).toBe('MISS');
+    expect(b2.headers.get('x-cache')).toBe('FRESH');
+    expect(b2.headers.get('content-encoding')).toBeNull();
+    expect(new Uint8Array(await b1.arrayBuffer())).toEqual(binaryPayload);
+    expect(new Uint8Array(await b2.arrayBuffer())).toEqual(binaryPayload);
+
+    // 2. 204 No Content & HEAD null body
+    const nullHandler = withWebShield(
+      shield,
+      async (req) => new Response(null, { status: req.method === 'HEAD' ? 200 : 204 }),
+      { ttlMs: 5_000, beta: 0 },
+    );
+    expect((await nullHandler(new Request('https://example.com/empty'))).status).toBe(204);
+    expect((await nullHandler(new Request('https://example.com/head', { method: 'HEAD' }))).status).toBe(200);
+
+    // 3. 500, private, and no-store responses are NEVER cached
+    let errCalls = 0;
+    const errHandler = withWebShield(
+      shield,
+      async (req) => {
+        errCalls += 1;
+        const p = new URL(req.url).pathname;
+        if (p === '/500') return new Response('boom', { status: 500 });
+        if (p === '/private') return new Response('secret', { headers: { 'cache-control': 'private, max-age=60' } });
+        return new Response('nostore', { headers: { 'cache-control': 'no-store' } });
+      },
+      { ttlMs: 5_000, beta: 0, key: (req) => new URL(req.url).pathname },
+    );
+
+    for (const p of ['/500', '/500', '/private', '/private', '/nostore', '/nostore']) {
+      const res = await errHandler(new Request(`https://example.com${p}`));
+      expect(res.headers.get('x-cache')).toBe('MISS');
+    }
+    expect(errCalls).toBe(6);
+
+    // 4. Custom shouldCacheResponse + user shouldCache
+    const customCacheCalls = vi.fn(() => false);
+    const customHandler = withWebShield(
+      shield,
+      async () => new Response('ok', { headers: { 'content-type': 'text/plain' } }),
+      {
+        ttlMs: 5_000,
+        shouldCacheResponse: () => true,
+        shouldCache: customCacheCalls,
+      },
+    );
+    await customHandler(new Request('https://example.com/custom'));
+    expect(customCacheCalls).toHaveBeenCalledTimes(1);
+  });
+
+  it('withHonoShield handles safe executionCtx throwing, method bypass, and response replacement', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const middleware = withHonoShield(shield, { ttlMs: 5_000, beta: 0, headerName: 'X-Edge-Cache' });
+
+    const makeCtx = (url: string, method = 'GET', throwExecCtx = true): HonoContextLike => {
+      const ctx: HonoContextLike = {
+        req: { raw: new Request(url, { method }) },
+        res: new Response('placeholder'),
+      };
+      if (throwExecCtx) {
+        Object.defineProperty(ctx, 'executionCtx', {
+          get() {
+            throw new Error('No ExecutionContext on Node');
+          },
+        });
+      }
+      return ctx;
+    };
+
+    let handlerRuns = 0;
+    const next = async (ctx: HonoContextLike) => {
+      handlerRuns += 1;
+      ctx.res = Response.json({ ok: true, run: handlerRuns });
+    };
+
+    const c1 = makeCtx('https://hono.dev/items?b=2&a=1');
+    await middleware(c1, () => next(c1));
+    expect(c1.res.headers.get('x-edge-cache')).toBe('MISS');
+    expect(await c1.res.json()).toEqual({ ok: true, run: 1 });
+
+    const c2 = makeCtx('https://hono.dev/items?a=1&b=2');
+    await middleware(c2, () => next(c2));
+    expect(c2.res.headers.get('x-edge-cache')).toBe('FRESH');
+    expect(await c2.res.json()).toEqual({ ok: true, run: 1 });
+    expect(handlerRuns).toBe(1);
+
+    const cPost = makeCtx('https://hono.dev/items', 'POST');
+    await middleware(cPost, () => next(cPost));
+    expect(cPost.res.headers.get('x-edge-cache')).toBeNull();
+    expect(handlerRuns).toBe(2);
+  });
+
+  it('withExpressShield and withFastifyShield support headers, method bypass, errors, and createHttpShield factory', async () => {
+    const shield = new StampedeShield<{ ok: boolean }>(new MemoryCacheAdapter());
+    const http = createHttpShield(shield, { ttlMs: 5_000, beta: 0, debugHeaders: true });
+    expect(http.shield).toBe(shield);
+
+    // Express with status().json()
+    const expressHeaders = new Map<string, string>();
+    let expressBody: unknown;
+    let expressStatus = 0;
+    const expressRes: ExpressResponseLike = {
+      writableEnded: false,
+      setHeader(k, v) { expressHeaders.set(k.toLowerCase(), v); },
+      status(code) { expressStatus = code; return this; },
+      json(body) { expressBody = body; this.writableEnded = true; },
+    };
+    const next = vi.fn();
+    const expressHandler = http.express(async () => ({ ok: true }), { statusCode: 201 });
+    await expressHandler({ method: 'GET', originalUrl: '/exp?b=2&a=1' }, expressRes, next);
+    expect(expressStatus).toBe(201);
+    expect(expressBody).toEqual({ ok: true });
+    expect(expressHeaders.get('x-cache')).toBe('MISS');
+    expect(expressHeaders.get('x-flight-coalesced')).toBe('1');
+    expect(next).not.toHaveBeenCalled();
+
+    // Express bypass POST + json()-only fallback
+    const postRes: ExpressResponseLike = {
+      setHeader() {},
+      json(body) { expressBody = body; },
+    };
+    await expressHandler({ method: 'POST', url: '/exp' }, postRes, next);
+    expect(expressBody).toEqual({ ok: true });
+
+    // Express error forwarding via next(err)
+    const failing = withExpressShield(shield, async () => {
+      throw new Error('db down');
+    }, { key: 'fail-exp' });
+    await failing({ method: 'GET', url: '/fail' }, expressRes, next);
+    expect(next).toHaveBeenCalledWith(expect.any(Error));
+
+    // Fastify wrapper
+    const fastifyHeaders = new Map<string, string>();
+    const fastifyReply: FastifyReplyLike = {
+      header(k, v) { fastifyHeaders.set(k.toLowerCase(), v); },
+    };
+    const fastifyHandler = http.fastify(async () => ({ ok: true }), { key: 'fst:1' });
+    expect(await fastifyHandler({ method: 'GET', url: '/f' }, fastifyReply)).toEqual({ ok: true });
+    expect(fastifyHeaders.get('x-cache')).toBe('MISS');
+    expect(await fastifyHandler({ method: 'GET', url: '/f' }, fastifyReply)).toEqual({ ok: true });
+    expect(fastifyHeaders.get('x-cache')).toBe('FRESH');
+    expect(await fastifyHandler({ method: 'POST', url: '/f' }, fastifyReply)).toEqual({ ok: true });
+  });
+
+  it('fails open when cache adapter errors and onCacheError is passed', async () => {
+    const brokenCache: CacheAdapter<CachedResponseSnapshot> = {
+      async get() { throw new Error('redis down'); },
+      async set() { throw new Error('redis down'); },
+      async delete() {},
+    };
+    const onCacheError = vi.fn();
+    const shield = new StampedeShield<CachedResponseSnapshot>(brokenCache);
+    const handler = withWebShield(
+      shield,
+      async () => Response.json({ alive: true }),
+      { onCacheError, debugHeaders: true },
+    );
+
+    const res = await handler(new Request('https://example.com/health'));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-cache')).toBe('MISS');
+    expect(res.headers.get('x-cache-error')).toBe('true');
+    expect(await res.json()).toEqual({ alive: true });
+    expect(onCacheError).toHaveBeenCalledTimes(2);
+  });
+
+  it('covers createHttpShield web/hono helpers, external signal abort, and Express end()/removeListener fallbacks', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const http = createHttpShield(shield, { ttlMs: 5_000, beta: 0 });
+
+    const web = http.web(async () => Response.json({ via: 'factory-web' }), { key: 'fw' });
+    expect(await (await web(new Request('https://example.com/fw'))).json()).toEqual({ via: 'factory-web' });
+
+    const honoMw = http.hono({ key: 'fh' });
+    const ctx: HonoContextLike = {
+      req: { raw: new Request('https://example.com/fh') },
+      res: new Response(),
+      executionCtx: { waitUntil() {} },
+    };
+    await honoMw(ctx, async () => {
+      ctx.res = Response.json({ via: 'factory-hono' });
+    });
+    expect(await ctx.res.json()).toEqual({ via: 'factory-hono' });
+
+    // Express end()-only + removeListener fallback + external AbortSignal
+    const jsonShield = new StampedeShield<{ v: number }>(new MemoryCacheAdapter());
+    const listeners = new Map<string, Set<() => void>>();
+    let rawBody = '';
+    const rawRes: ExpressResponseLike = {
+      writableEnded: false,
+      setHeader() {},
+      end(chunk) {
+        rawBody = chunk ?? '';
+        this.writableEnded = true;
+      },
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, new Set());
+        listeners.get(ev)!.add(fn);
+      },
+      removeListener(ev, fn) {
+        listeners.get(ev)?.delete(fn);
+      },
+    };
+    const next = vi.fn();
+    const ac = new AbortController();
+    const expHandler = withExpressShield(jsonShield, async () => ({ v: 1 }), { key: 'end-only' });
+    await expHandler({ method: 'GET', url: '/e', signal: ac.signal }, rawRes, next);
+    expect(JSON.parse(rawBody)).toEqual({ v: 1 });
+    expect(listeners.get('close')?.size ?? 0).toBe(0);
+
+    // Pre-aborted external signal rejects without calling next()
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already gone'));
+    await expHandler(
+      { method: 'GET', url: '/e2', signal: preAborted.signal },
+      { writableEnded: false, setHeader() {}, end() {} },
+      next,
+    );
+    expect(next).not.toHaveBeenCalled();
+
+    // External signal aborting mid-flight cancels caller cleanly
+    const liveAc = new AbortController();
+    const slowHandler = withExpressShield(
+      jsonShield,
+      () => new Promise<{ v: number }>(() => {}),
+      { key: 'slow-exp' },
+    );
+    const pending = slowHandler(
+      { method: 'GET', url: '/slow', signal: liveAc.signal },
+      { writableEnded: false, setHeader() {}, end() {} },
+      next,
+    );
+    liveAc.abort(new Error('mid-flight abort'));
+    await pending;
+    expect(next).not.toHaveBeenCalled();
+  });
+});

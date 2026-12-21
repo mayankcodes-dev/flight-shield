@@ -1,0 +1,679 @@
+import type { CacheHitStatus, ShieldOptions, ShieldResult, StampedeShield } from './shield.js';
+
+/** Uppercase value emitted in the `X-Cache` response header. */
+export type CacheHeaderValue = 'FRESH' | 'STALE' | 'MISS';
+
+/**
+ * JSON-serializable HTTP response snapshot cached inside any `CacheAdapter`
+ * (including `MemoryCacheAdapter`, `createRedisAdapter`, and `TieredCacheAdapter`).
+ */
+export interface CachedResponseSnapshot {
+  status: number;
+  statusText: string;
+  headers: Array<[string, string]>;
+  body: string;
+  encoding: 'utf8' | 'base64';
+}
+
+/** Shared HTTP wrapper options forwarded to `StampedeShield.getOrSetWithMeta()`. */
+export interface HttpShieldBaseOptions<T>
+  extends Omit<ShieldOptions<T>, 'signal'> {
+  /** Response header name reporting cache status. @default 'X-Cache' */
+  headerName?: string;
+  /**
+   * Emit diagnostic headers (`X-Cache-Revalidated`, `X-Flight-Shared`,
+   * `X-Flight-Coalesced`, `X-Cache-Error`) alongside `X-Cache`.
+   * @default false
+   */
+  debugHeaders?: boolean;
+  /** HTTP methods eligible for coalescing and caching. @default ['GET', 'HEAD'] */
+  methods?: readonly string[];
+}
+
+/** Options for Web Standard `Request`/`Response` and Hono wrappers. */
+export interface WebShieldOptions
+  extends HttpShieldBaseOptions<CachedResponseSnapshot> {
+  /** Cache key string or resolver derived from the incoming Web `Request`. Defaults to `defaultHttpKey`. */
+  key?: string | ((request: Request) => string);
+  /**
+   * Predicate deciding whether a `Response` may be stored in cache.
+   * Defaults to caching `2xx` responses without `Cache-Control: no-store` or `private`.
+   */
+  shouldCacheResponse?: (response: Response) => boolean;
+  /**
+   * Lowercase header names stripped before storing cached snapshots.
+   * @default ['set-cookie', 'set-cookie2']
+   */
+  stripHeaders?: readonly string[];
+}
+
+/** Minimal structural type for Express/Connect requests (zero dependency on `express`). */
+export interface ExpressRequestLike {
+  method?: string;
+  originalUrl?: string;
+  url?: string;
+  headers?: Record<string, string | string[] | undefined>;
+  signal?: AbortSignal;
+}
+
+/** Minimal structural type for Express/Connect responses (zero dependency on `express`). */
+export interface ExpressResponseLike {
+  writableEnded?: boolean;
+  statusCode?: number;
+  setHeader(name: string, value: string): unknown;
+  status?(code: number): ExpressResponseLike;
+  json?(body: unknown): unknown;
+  end?(chunk?: string): unknown;
+  on?(event: 'close' | 'finish', listener: () => void): unknown;
+  off?(event: 'close' | 'finish', listener: () => void): unknown;
+  removeListener?(event: 'close' | 'finish', listener: () => void): unknown;
+}
+
+/** Express/Connect `next` callback signature. */
+export type ExpressNextLike = (error?: unknown) => void;
+
+/** Options for `withExpressShield`. */
+export interface ExpressShieldOptions<Req extends ExpressRequestLike, T>
+  extends HttpShieldBaseOptions<T> {
+  /** Cache key string or resolver. Defaults to method + canonical path/query. */
+  key?: string | ((req: Req) => string);
+  /** Status code sent on resolved JSON responses. @default 200 */
+  statusCode?: number;
+}
+
+/** Minimal structural type for Fastify requests (zero dependency on `fastify`). */
+export interface FastifyRequestLike {
+  method?: string;
+  url?: string;
+  raw?: {
+    url?: string;
+    headers?: Record<string, string | string[] | undefined>;
+    on?(event: 'close', listener: () => void): unknown;
+    off?(event: 'close', listener: () => void): unknown;
+    removeListener?(event: 'close', listener: () => void): unknown;
+  };
+  headers?: Record<string, string | string[] | undefined>;
+  signal?: AbortSignal;
+}
+
+/** Minimal structural type for Fastify replies (zero dependency on `fastify`). */
+export interface FastifyReplyLike {
+  header(name: string, value: string): unknown;
+  raw?: {
+    writableEnded?: boolean;
+    on?(event: 'close' | 'finish', listener: () => void): unknown;
+    off?(event: 'close' | 'finish', listener: () => void): unknown;
+    removeListener?(event: 'close' | 'finish', listener: () => void): unknown;
+  };
+}
+
+/** Options for `withFastifyShield`. */
+export interface FastifyShieldOptions<Req extends FastifyRequestLike, T>
+  extends HttpShieldBaseOptions<T> {
+  /** Cache key string or resolver. Defaults to method + canonical path/query. */
+  key?: string | ((req: Req) => string);
+}
+
+/** Minimal structural type for Hono `Context` (zero dependency on `hono`). */
+export interface HonoContextLike {
+  req: { raw: Request };
+  res: Response;
+  executionCtx?: { waitUntil?(promise: Promise<unknown>): void };
+}
+
+/** Hono-compatible middleware signature. */
+export type HonoMiddlewareLike<C extends HonoContextLike = HonoContextLike> = (
+  c: C,
+  next: () => Promise<void>,
+) => Promise<void>;
+
+const DEFAULT_METHODS = ['GET', 'HEAD'] as const;
+const DEFAULT_HEADER_NAME = 'X-Cache';
+const DEFAULT_STRIP_HEADERS = ['set-cookie', 'set-cookie2'] as const;
+const ALWAYS_STRIP_ON_SNAPSHOT = new Set([
+  'content-encoding',
+  'content-length',
+  'transfer-encoding',
+]);
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const BASE64_CHUNK_SIZE = 8_192;
+
+const uncacheableSnapshots = new WeakSet<CachedResponseSnapshot>();
+
+function statusToHeader(status: CacheHitStatus): CacheHeaderValue {
+  if (status === 'fresh') return 'FRESH';
+  if (status === 'stale') return 'STALE';
+  return 'MISS';
+}
+
+function normalizeMethods(methods?: readonly string[]): Set<string> {
+  const source = methods ?? DEFAULT_METHODS;
+  return new Set(source.map((m) => m.toUpperCase()));
+}
+
+function canonicalizeUrl(rawUrl: string): string {
+  const url = new URL(rawUrl, 'http://localhost');
+  const sorted = Array.from(url.searchParams.entries()).sort((a, b) =>
+    a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]),
+  );
+  const query = new URLSearchParams(sorted).toString();
+  const base = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+    ? `${url.origin}${url.pathname}`
+    : url.pathname;
+  return query.length > 0 ? `${base}?${query}` : base;
+}
+
+/**
+ * Generates a deterministic cache key from a Web `Request` using uppercased
+ * HTTP method, origin, pathname, and canonically sorted query parameters.
+ */
+export function defaultHttpKey(request: Request): string {
+  return `${request.method.toUpperCase()}:${canonicalizeUrl(request.url)}`;
+}
+
+function defaultShouldCacheResponse(response: Response): boolean {
+  if (response.status < 200 || response.status >= 300) {
+    return false;
+  }
+  const cacheControl = response.headers.get('cache-control');
+  if (cacheControl === null) {
+    return true;
+  }
+  const directives = cacheControl
+    .toLowerCase()
+    .split(',')
+    .map((part) => part.trim().split('=')[0]?.trim());
+  return !directives.includes('no-store') && !directives.includes('private');
+}
+
+function isTextContentType(contentType: string): boolean {
+  if (contentType === '') {
+    return true;
+  }
+  const lower = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return (
+    lower.startsWith('text/') ||
+    lower === 'application/json' ||
+    lower.endsWith('+json') ||
+    lower === 'application/xml' ||
+    lower.endsWith('+xml') ||
+    lower === 'application/javascript' ||
+    lower === 'application/x-www-form-urlencoded'
+  );
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_SIZE) {
+    const slice = bytes.subarray(i, i + BASE64_CHUNK_SIZE);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function captureResponseSnapshot(
+  response: Response,
+  requestMethod: string,
+  options: WebShieldOptions,
+): Promise<CachedResponseSnapshot> {
+  const stripSet = new Set(
+    (options.stripHeaders ?? DEFAULT_STRIP_HEADERS).map((h) => h.toLowerCase()),
+  );
+  const headers: Array<[string, string]> = [];
+  response.headers.forEach((value, name) => {
+    const lower = name.toLowerCase();
+    if (stripSet.has(lower) || ALWAYS_STRIP_ON_SNAPSHOT.has(lower)) {
+      return;
+    }
+    headers.push([name, value]);
+  });
+
+  const isNullBody =
+    NULL_BODY_STATUSES.has(response.status) || requestMethod.toUpperCase() === 'HEAD';
+
+  let body = '';
+  let encoding: 'utf8' | 'base64' = 'utf8';
+  if (!isNullBody) {
+    const contentType = response.headers.get('content-type') ?? '';
+    if (isTextContentType(contentType)) {
+      body = await response.text();
+      encoding = 'utf8';
+    } else {
+      const buffer = new Uint8Array(await response.arrayBuffer());
+      body = bytesToBase64(buffer);
+      encoding = 'base64';
+    }
+  }
+
+  const snapshot: CachedResponseSnapshot = {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+    body,
+    encoding,
+  };
+
+  const shouldCache = options.shouldCacheResponse ?? defaultShouldCacheResponse;
+  if (!shouldCache(response)) {
+    uncacheableSnapshots.add(snapshot);
+  }
+
+  return snapshot;
+}
+
+function collectResponseHeaders<T>(
+  result: ShieldResult<T>,
+  headerName: string,
+  debugHeaders: boolean,
+): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [[headerName, statusToHeader(result.status)]];
+  if (debugHeaders) {
+    pairs.push(['X-Cache-Revalidated', String(result.revalidated)]);
+    pairs.push(['X-Flight-Shared', String(result.shared)]);
+    pairs.push(['X-Flight-Coalesced', String(result.coalescedCount)]);
+    pairs.push(['X-Cache-Error', String(result.cacheError)]);
+  }
+  return pairs;
+}
+
+function buildResponseFromSnapshot(
+  result: ShieldResult<CachedResponseSnapshot>,
+  requestMethod: string,
+  headerName: string,
+  debugHeaders: boolean,
+): Response {
+  const snapshot = result.value;
+  const headers = new Headers(snapshot.headers);
+  for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
+    headers.set(name, value);
+  }
+
+  const isNullBody =
+    NULL_BODY_STATUSES.has(snapshot.status) || requestMethod.toUpperCase() === 'HEAD';
+  const bodyInit: BodyInit | null = isNullBody
+    ? null
+    : snapshot.encoding === 'base64'
+      ? (base64ToBytes(snapshot.body) as BodyInit)
+      : snapshot.body;
+
+  return new Response(bodyInit, {
+    status: snapshot.status,
+    statusText: snapshot.statusText,
+    headers,
+  });
+}
+
+function detectWaitUntil(args: readonly unknown[]): ((promise: Promise<unknown>) => void) | undefined {
+  for (const arg of args) {
+    if (
+      typeof arg === 'object' &&
+      arg !== null &&
+      typeof (arg as { waitUntil?: unknown }).waitUntil === 'function'
+    ) {
+      const ctx = arg as { waitUntil(promise: Promise<unknown>): void };
+      return ctx.waitUntil.bind(ctx);
+    }
+  }
+  return undefined;
+}
+
+function resolveWebShieldOptions(
+  request: Request,
+  options: WebShieldOptions,
+  extraArgs: readonly unknown[],
+): ShieldOptions<CachedResponseSnapshot> {
+  const userShouldCache = options.shouldCache;
+  return {
+    ttlMs: options.ttlMs,
+    staleTtlMs: options.staleTtlMs,
+    beta: options.beta,
+    softTimeoutMs: options.softTimeoutMs,
+    timeoutMs: options.timeoutMs,
+    maxFlightWindowMs: options.maxFlightWindowMs,
+    clone: options.clone,
+    onBackgroundError: options.onBackgroundError,
+    onCacheError: options.onCacheError,
+    waitUntil: options.waitUntil ?? detectWaitUntil(extraArgs),
+    signal: request.signal,
+    shouldCache: (snapshot) => {
+      if (uncacheableSnapshots.has(snapshot)) {
+        return false;
+      }
+      return userShouldCache === undefined ? true : userShouldCache(snapshot);
+    },
+  };
+}
+
+function resolveRequestKey<Req>(
+  method: string,
+  url: string,
+  keyOption: string | ((req: Req) => string) | undefined,
+  req: Req,
+): string {
+  if (typeof keyOption === 'string') {
+    return keyOption;
+  }
+  if (typeof keyOption === 'function') {
+    return keyOption(req);
+  }
+  return `${method.toUpperCase()}:${canonicalizeUrl(url)}`;
+}
+
+function attachCloseAbort(
+  emitter: {
+    writableEnded?: boolean;
+    on?(event: 'close' | 'finish', listener: () => void): unknown;
+    off?(event: 'close' | 'finish', listener: () => void): unknown;
+    removeListener?(event: 'close' | 'finish', listener: () => void): unknown;
+  } | undefined,
+  externalSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+
+  const onExternalAbort = (): void => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal !== undefined) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const onClose = (): void => {
+    if (emitter?.writableEnded !== true) {
+      controller.abort(new DOMException('Client disconnected', 'AbortError'));
+    }
+  };
+  const onFinish = (): void => {
+    detach();
+  };
+  const detach = (): void => {
+    if (emitter?.off !== undefined) {
+      emitter.off('close', onClose);
+      emitter.off('finish', onFinish);
+    } else if (emitter?.removeListener !== undefined) {
+      emitter.removeListener('close', onClose);
+      emitter.removeListener('finish', onFinish);
+    }
+    if (externalSignal !== undefined) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  if (emitter?.on !== undefined) {
+    emitter.on('close', onClose);
+    emitter.on('finish', onFinish);
+  }
+
+  return { signal: controller.signal, cleanup: detach };
+}
+
+function stripNodeOptions<T>(options: HttpShieldBaseOptions<T>): Omit<ShieldOptions<T>, 'signal'> {
+  return {
+    ttlMs: options.ttlMs,
+    staleTtlMs: options.staleTtlMs,
+    beta: options.beta,
+    softTimeoutMs: options.softTimeoutMs,
+    timeoutMs: options.timeoutMs,
+    maxFlightWindowMs: options.maxFlightWindowMs,
+    clone: options.clone,
+    shouldCache: options.shouldCache,
+    waitUntil: options.waitUntil,
+    onBackgroundError: options.onBackgroundError,
+    onCacheError: options.onCacheError,
+  };
+}
+
+/**
+ * Wraps a Web Standard `(request: Request, ...args) => Promise<Response>` handler
+ * (Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve) with
+ * `StampedeShield` coalescing, SWR/XFetch caching, `X-Cache` headers,
+ * `request.signal` cancellation, and automatic `ExecutionContext.waitUntil` wiring.
+ */
+export function withWebShield<Args extends unknown[]>(
+  shield: StampedeShield<CachedResponseSnapshot>,
+  handler: (request: Request, ...args: Args) => Promise<Response> | Response,
+  options: WebShieldOptions = {},
+): (request: Request, ...args: Args) => Promise<Response> {
+  const allowedMethods = normalizeMethods(options.methods);
+  const headerName = options.headerName ?? DEFAULT_HEADER_NAME;
+  const debugHeaders = options.debugHeaders ?? false;
+
+  return async (request: Request, ...args: Args): Promise<Response> => {
+    const method = request.method.toUpperCase();
+    if (!allowedMethods.has(method)) {
+      return handler(request, ...args);
+    }
+
+    const key = typeof options.key === 'string'
+      ? options.key
+      : typeof options.key === 'function'
+        ? options.key(request)
+        : defaultHttpKey(request);
+
+    const result = await shield.getOrSetWithMeta(
+      key,
+      async () => {
+        const response = await handler(request, ...args);
+        return captureResponseSnapshot(response, method, options);
+      },
+      resolveWebShieldOptions(request, options, args),
+    );
+
+    return buildResponseFromSnapshot(result, method, headerName, debugHeaders);
+  };
+}
+
+/**
+ * Returns a Hono-compatible middleware that wraps downstream route handlers
+ * with `StampedeShield` caching, `X-Cache` headers, `c.req.raw.signal`, and
+ * safe `c.executionCtx.waitUntil` detection (safe across Node, Bun, Deno, and Workers).
+ */
+export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
+  shield: StampedeShield<CachedResponseSnapshot>,
+  options: WebShieldOptions = {},
+): HonoMiddlewareLike<C> {
+  const allowedMethods = normalizeMethods(options.methods);
+  const headerName = options.headerName ?? DEFAULT_HEADER_NAME;
+  const debugHeaders = options.debugHeaders ?? false;
+
+  return async (c: C, next: () => Promise<void>): Promise<void> => {
+    const request = c.req.raw;
+    const method = request.method.toUpperCase();
+    if (!allowedMethods.has(method)) {
+      await next();
+      return;
+    }
+
+    const key = typeof options.key === 'string'
+      ? options.key
+      : typeof options.key === 'function'
+        ? options.key(request)
+        : defaultHttpKey(request);
+
+    let extraArgs: unknown[] = [];
+    try {
+      const ctx = c.executionCtx;
+      if (ctx !== undefined) {
+        extraArgs = [ctx];
+      }
+    } catch {
+      // Hono throws when accessing executionCtx outside Cloudflare Workers.
+    }
+
+    const result = await shield.getOrSetWithMeta(
+      key,
+      async () => {
+        await next();
+        return captureResponseSnapshot(c.res, method, options);
+      },
+      resolveWebShieldOptions(request, options, extraArgs),
+    );
+
+    c.res = buildResponseFromSnapshot(result, method, headerName, debugHeaders);
+  };
+}
+
+/**
+ * Wraps an Express/Connect JSON route handler with `StampedeShield` coalescing,
+ * SWR caching, `X-Cache` headers, and automatic client-disconnect cancellation.
+ */
+export function withExpressShield<
+  T,
+  Req extends ExpressRequestLike = ExpressRequestLike,
+  Res extends ExpressResponseLike = ExpressResponseLike,
+>(
+  shield: StampedeShield<T>,
+  handler: (req: Req, signal: AbortSignal) => Promise<T> | T,
+  options: ExpressShieldOptions<Req, T> = {},
+): (req: Req, res: Res, next: ExpressNextLike) => Promise<void> {
+  const allowedMethods = normalizeMethods(options.methods);
+  const headerName = options.headerName ?? DEFAULT_HEADER_NAME;
+  const debugHeaders = options.debugHeaders ?? false;
+  const statusCode = options.statusCode ?? 200;
+  const baseShieldOptions = stripNodeOptions(options);
+
+  return async (req: Req, res: Res, next: ExpressNextLike): Promise<void> => {
+    const { signal, cleanup } = attachCloseAbort(res, req.signal);
+    const sendJson = (value: T): void => {
+      if (typeof res.status === 'function' && typeof res.json === 'function') {
+        res.status(statusCode).json?.(value);
+        return;
+      }
+      if (typeof res.json === 'function') {
+        res.json(value);
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.end?.(JSON.stringify(value));
+    };
+
+    try {
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (!allowedMethods.has(method)) {
+        const value = await handler(req, signal);
+        sendJson(value);
+        return;
+      }
+
+      const key = resolveRequestKey(method, req.originalUrl ?? req.url ?? '/', options.key, req);
+      const result = await shield.getOrSetWithMeta(
+        key,
+        (loaderSignal) => Promise.resolve(handler(req, loaderSignal)),
+        { ...baseShieldOptions, signal },
+      );
+
+      if (res.writableEnded === true || signal.aborted) {
+        return;
+      }
+
+      for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
+        res.setHeader(name, value);
+      }
+      sendJson(result.value);
+    } catch (error) {
+      if (!signal.aborted) {
+        next(error);
+      }
+    } finally {
+      cleanup();
+    }
+  };
+}
+
+/**
+ * Wraps a Fastify route handler with `StampedeShield` coalescing, SWR caching,
+ * `X-Cache` headers, and automatic client-disconnect cancellation.
+ */
+export function withFastifyShield<
+  T,
+  Req extends FastifyRequestLike = FastifyRequestLike,
+  Reply extends FastifyReplyLike = FastifyReplyLike,
+>(
+  shield: StampedeShield<T>,
+  handler: (req: Req, signal: AbortSignal) => Promise<T> | T,
+  options: FastifyShieldOptions<Req, T> = {},
+): (req: Req, reply: Reply) => Promise<T> {
+  const allowedMethods = normalizeMethods(options.methods);
+  const headerName = options.headerName ?? DEFAULT_HEADER_NAME;
+  const debugHeaders = options.debugHeaders ?? false;
+  const baseShieldOptions = stripNodeOptions(options);
+
+  return async (req: Req, reply: Reply): Promise<T> => {
+    const { signal, cleanup } = attachCloseAbort(reply.raw, req.signal);
+    try {
+      const method = (req.method ?? 'GET').toUpperCase();
+      if (!allowedMethods.has(method)) {
+        return await handler(req, signal);
+      }
+
+      const key = resolveRequestKey(method, req.url ?? req.raw?.url ?? '/', options.key, req);
+      const result = await shield.getOrSetWithMeta(
+        key,
+        (loaderSignal) => Promise.resolve(handler(req, loaderSignal)),
+        { ...baseShieldOptions, signal },
+      );
+
+      for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
+        reply.header(name, value);
+      }
+      return result.value;
+    } finally {
+      cleanup();
+    }
+  };
+}
+
+/**
+ * Creates a reusable HTTP helper bound to a `StampedeShield` instance and
+ * shared route defaults (`ttlMs`, `staleTtlMs`, `softTimeoutMs`, `onCacheError`,
+ * `waitUntil`, `headerName`, `debugHeaders`).
+ */
+export function createHttpShield<T = CachedResponseSnapshot>(
+  shield: StampedeShield<T>,
+  defaults: HttpShieldBaseOptions<T> = {},
+) {
+  return {
+    shield,
+    web: <Args extends unknown[]>(
+      handler: (request: Request, ...args: Args) => Promise<Response> | Response,
+      options: WebShieldOptions = {},
+    ) =>
+      withWebShield(
+        shield as unknown as StampedeShield<CachedResponseSnapshot>,
+        handler,
+        { ...(defaults as unknown as WebShieldOptions), ...options },
+      ),
+    hono: <C extends HonoContextLike = HonoContextLike>(options: WebShieldOptions = {}) =>
+      withHonoShield<C>(
+        shield as unknown as StampedeShield<CachedResponseSnapshot>,
+        { ...(defaults as unknown as WebShieldOptions), ...options },
+      ),
+    express: <
+      Req extends ExpressRequestLike = ExpressRequestLike,
+      Res extends ExpressResponseLike = ExpressResponseLike,
+    >(
+      handler: (req: Req, signal: AbortSignal) => Promise<T> | T,
+      options: ExpressShieldOptions<Req, T> = {},
+    ) => withExpressShield(shield, handler, { ...defaults, ...options }),
+    fastify: <
+      Req extends FastifyRequestLike = FastifyRequestLike,
+      Reply extends FastifyReplyLike = FastifyReplyLike,
+    >(
+      handler: (req: Req, signal: AbortSignal) => Promise<T> | T,
+      options: FastifyShieldOptions<Req, T> = {},
+    ) => withFastifyShield(shield, handler, { ...defaults, ...options }),
+  };
+}
