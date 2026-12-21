@@ -91,26 +91,29 @@ import type {
   - `waitUntil?: (promise: Promise<unknown>) => void`
   - `onCacheError?: (error, op: "get" | "set" | "delete", key) => void | Promise<void>`
   - `onBackgroundError?: (error, key) => void | Promise<void>`
-- `MemoryCacheAdapter<T>(maxEntries | { maxEntries?, maxBytes?, sizeOf? })`: LRU cache with entry count (`1_000`) and optional byte budget (`maxBytes` / `sizeOf`), exposing `size`, `byteSize`, and `maxBytes`.
-- `TieredCacheAdapter<T>({ l1, l2, l1TtlCapMs?, onL2Error? })`: L1 + L2 composable adapter with non-extending L2->L1 backfill and L2 outage fallback.
-- `createRedisAdapter(client, { prefix?, mode?, serialize?, deserialize? })`: zero-dep adapter for `node-redis`, `ioredis`, and Upstash Redis using `pxMs` (`ttlMs + staleTtlMs`).
+- `MemoryCacheAdapter<T>(maxEntries | { maxEntries?, maxBytes?, sizeOf? })`: LRU cache with entry count (`1_000`) and optional byte budget (`maxBytes` / `sizeOf`), exposing `size`, `byteSize`, `maxEntries`, and `maxBytes`.
+- `TieredCacheAdapter<T>({ l1, l2, l1TtlCapMs?, onL2Error? })`: L1 + L2 composable adapter with non-extending L2->L1 backfill and L2 outage fallback. Sibling pods retain their local L1 copy until `l1TtlCapMs` elapses after another pod calls `softPurge()`.
+- `createRedisAdapter(client, { prefix?, mode?, serialize?, deserialize? })`: zero-dep adapter for `node-redis`, `ioredis` (auto-detected via `typeof client.status === 'string'`), and Upstash Redis (**pass `mode: 'upstash'` explicitly**) using `pxMs` (`ttlMs + staleTtlMs`).
 
 ### 3. BatchFlight (`new BatchFlight<K, V>(batchFn, options?)`)
 
 - `load(key): Promise<V>`, `loadMany(keys): Promise<Array<V | Error>>`
-- `pendingCount: number`, `flush(): void`, `clear(reason?): number`
+- `pendingCount: number` (active collection window + FIFO waiting batches)
+- `flush(): void` (dispatches immediately or enqueues FIFO when `active >= maxConcurrentBatches`, without awaiting `batchFn`)
+- `clear(reason?): number` (cancels flush timer, rejects open window + FIFO queued waiters, returns deduplicated cleared count without aborting running `batchFn` calls)
 - `BatchOptions<K>`: `{ maxBatchSize?: number; maxConcurrentBatches?: number; maxWindowMs?: number; keySerializer?; timeoutMs? }`.
 - Invariant: `Array` returns must match `keys.length`; `Map` keys match via `keySerializer`.
 
 ### 4. `flight-shield/http`
 
+- **Type rule:** `withWebShield` and `withHonoShield` require `StampedeShield<CachedResponseSnapshot>`; `withExpressShield` and `withFastifyShield` accept domain-typed `StampedeShield<T>`.
 - `withWebShield(shield, handler, options?)` — Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve; caches JSON-serializable `CachedResponseSnapshot` (UTF-8 / base64), null-body safe (`204`/`304`/`HEAD`), auto-wires `request.signal` and `ExecutionContext.waitUntil`, sets `X-Cache: FRESH | STALE | MISS`.
 - `withHonoShield(shield, options?)` — Hono middleware with safe `c.executionCtx` detection.
-- `withExpressShield(shield, handler, options?)` — Express/Connect wrapper with `res.on("close")` disconnect abort.
+- `withExpressShield(shield, handler, options?)` — Express/Connect wrapper with `res.on("close")` disconnect abort. For NestJS controllers, inject a singleton `StampedeShield` and use `@Res({ passthrough: true })` + `getOrSetWithMeta()` so NestJS exception filters/interceptors stay intact.
 - `withFastifyShield(shield, handler, options?)` — Fastify wrapper with raw disconnect abort.
-- `createHttpShield(shield, defaults?)` — shared defaults factory returning `{ shield, web, hono, express, fastify }`.
+- `createHttpShield(shield, defaults?)` — shared defaults factory (`ttlMs`, `staleTtlMs`, `softTimeoutMs`, `onCacheError`, `waitUntil`, `headerName`, `debugHeaders`, `methods`) returning `{ shield, web, hono, express, fastify }`.
 - `defaultHttpKey(request)` — `${METHOD}:${origin}${pathname}?sortedParams`.
-- Safe defaults: bypasses non-`GET`/`HEAD`, skips non-2xx and `Cache-Control: private` / `no-store`, strips `set-cookie`/`set-cookie2`, opt-in `debugHeaders`.
+- Safe defaults: bypasses non-`GET`/`HEAD`, skips non-2xx, `Vary: */Authorization/Cookie`, and `Cache-Control: private`/`no-store`, strips `set-cookie`/`set-cookie2`, opt-in `debugHeaders`.
 
 ### 5. serializeKey (`serializeKey(input: unknown): string`)
 
@@ -123,9 +126,10 @@ Deterministic, type-tagged serialization handling `BigInt`, circular refs (`ref:
 - Always pass `pxMs` (not `envelope.expiry`) to external TTL commands (`PX`).
 - Do NOT cache `set-cookie` or `private` / `no-store` responses.
 
+- `shouldCache` / `ttlMs` / `clone` are per-call options on `StampedeShield`; keep `shouldCache: (v) => v !== null` when avoiding 404 caching while coalescing reads.
+
 ## Links
 
 - Repo: https://github.com/mayankcodes-dev/flight-shield
 - npm: https://www.npmjs.com/package/flight-shield
-- Agent guide: AGENTS.md
 - Changelog: CHANGELOG.md

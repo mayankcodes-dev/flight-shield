@@ -17,7 +17,7 @@ import {
   createRedisAdapter,
   BatchFlight,
 } from "flight-shield";
-import { withWebShield } from "flight-shield/http";
+import { withWebShield, type CachedResponseSnapshot } from "flight-shield/http";
 
 // 1. Coalesce concurrent identical calls into one upstream execution
 const user = await singleFlight.do(
@@ -26,20 +26,23 @@ const user = await singleFlight.do(
 );
 
 // 2. SWR + XFetch cache (Memory with maxBytes, Redis in 2 lines, or L1+L2 tiered)
-const shield = new StampedeShield(
-  new TieredCacheAdapter({
+const productShield = new StampedeShield<Product>(
+  new TieredCacheAdapter<Product>({
     l1: new MemoryCacheAdapter({ maxEntries: 1_000, maxBytes: 16 * 1024 * 1024 }),
     l2: createRedisAdapter(redisClient, { prefix: "app:" }),
   }),
 );
-const product = await shield.getOrSet(
+const product = await productShield.getOrSet(
   `product:${id}`,
   (signal) => db.getProduct(id, signal),
   { ttlMs: 30_000, staleTtlMs: 120_000, softTimeoutMs: 150 },
 );
 
-// 3. Protect HTTP routes in 3 lines (Next.js, Workers, Bun, Deno, Hono, Express, Fastify)
-export const GET = withWebShield(shield, (req) => fetchProductResponse(req), {
+// 3. Protect Web/Edge HTTP routes in 3 lines (Next.js, Workers, Bun, Deno, Hono, Express, Fastify)
+const httpShield = new StampedeShield<CachedResponseSnapshot>(
+  new MemoryCacheAdapter({ maxEntries: 1_000, maxBytes: 16 * 1024 * 1024 }),
+);
+export const GET = withWebShield(httpShield, (req) => fetchProductResponse(req), {
   ttlMs: 30_000,
   staleTtlMs: 120_000,
   onCacheError: (err, op, key) => logger.warn({ err, op, key }),
@@ -53,7 +56,7 @@ const userBatch = new BatchFlight<number, User>(
 const alice = await userBatch.load(1);
 ```
 
-See the collapsible [Reference](#reference) sections and runnable [examples](./examples/README.md) below for full API signatures, Redis adapters, serialization rules, error contracts, and agent integration notes.
+See the collapsible [Reference](#reference) sections and runnable [examples](./examples/README.md) below for full API signatures, Redis adapters, serialization rules, error contracts, and [machine-readable specs](./llms.txt).
 
 ## Configuration
 
@@ -67,13 +70,14 @@ const user = await singleFlight.do(
   { timeoutMs: 2_000, clone: true, maxFlightWindowMs: 500, signal: req.signal },
 );
 
-// StampedeShield: dynamic TTL, fail-open Redis errors, telemetry, soft purge
-const { value: item, status, shared } = await shield.getOrSetWithMeta(
+// StampedeShield: dynamic TTL, soft timeout, fail-open Redis errors, telemetry, soft purge
+const { value: item, status, shared } = await productShield.getOrSetWithMeta(
   `item:${id}`,
   (signal) => db.getItem(id, signal),
   {
     ttlMs: (val) => (val === null ? 5_000 : 300_000),
     staleTtlMs: 120_000,
+    softTimeoutMs: 150,
     beta: 1,
     shouldCache: (val) => val !== null,
     waitUntil: ctx.waitUntil.bind(ctx),
@@ -81,12 +85,12 @@ const { value: item, status, shared } = await shield.getOrSetWithMeta(
     onBackgroundError: (err, key) => logger.warn({ err, key }),
   },
 );
-await shield.softPurge(`item:${id}`);
+await productShield.softPurge(`item:${id}`);
 
-// BatchFlight: control batch ceiling, collection window, and key identity
-const batch = new BatchFlight<string, Record>(
+// BatchFlight: control batch ceiling, concurrency cap, collection window, and key identity
+const batch = new BatchFlight<string, Record<string, unknown>>(
   (keys, signal) => fetchRecords(keys, signal),
-  { maxBatchSize: 50, maxWindowMs: 10, timeoutMs: 3_000 },
+  { maxBatchSize: 50, maxConcurrentBatches: 4, maxWindowMs: 10, timeoutMs: 3_000 },
 );
 ```
 
@@ -310,7 +314,7 @@ const userB = await shield.getOrSet(`user:${id}`, () => db.findUser(id), {
 });
 ```
 
-Use `shield.softPurge(key)` after writes instead of `cache.delete(key)` when `staleTtlMs > 0`. It rewrites `envelope.expiry = 0` while keeping `envelope.staleExpiry` and remaining `pxMs` intact (or deletes the entry if `staleExpiry` has already elapsed). The next read returns stale data immediately and initiates one background refresh.
+Use `shield.softPurge(key)` after writes instead of `cache.delete(key)` when `staleTtlMs > 0`. It rewrites `envelope.expiry = 0` while keeping `envelope.staleExpiry` and remaining `pxMs` intact (or deletes the entry if `staleExpiry` has already elapsed). The next read returns stale data immediately and initiates one background refresh. When using `TieredCacheAdapter` across multiple pods, `softPurge(key)` invalidates local L1 and shared L2 immediately, while sibling pods retain their local L1 copy until `l1TtlCapMs` elapses.
 
 ### `CacheAdapter<T>`, `ShieldEnvelope<T>`, and `MemoryCacheAdapter<T>`
 
@@ -359,7 +363,7 @@ const shield = new StampedeShield(
 
 ### Redis adapter (2-line setup via `createRedisAdapter`)
 
-`createRedisAdapter(client, options?)` works with `node-redis` v4/v5, `ioredis`, and Upstash Redis (`mode: "upstash"`) with zero extra dependencies, and automatically persists using `pxMs` (`ttlMs + staleTtlMs`).
+`createRedisAdapter(client, options?)` works with `node-redis` v4/v5, `ioredis` (auto-detected via `typeof client.status === "string"`), and Upstash Redis (**always pass `mode: "upstash"` explicitly** for REST clients), with zero extra dependencies and automatic `pxMs` (`ttlMs + staleTtlMs`) persistence.
 
 ```ts
 // Using node-redis v4/v5:
@@ -487,9 +491,12 @@ serializeKey(new Set([1, "1"])); // distinct: number:1 vs string:"1"
 
 ```ts
 import { StampedeShield, MemoryCacheAdapter } from "flight-shield";
-import { withWebShield } from "flight-shield/http";
+import { withWebShield, type CachedResponseSnapshot } from "flight-shield/http";
 
-const shield = new StampedeShield(new MemoryCacheAdapter({ maxBytes: 16 * 1024 * 1024 }));
+// Web/Edge wrappers (`withWebShield`, `withHonoShield`) cache `CachedResponseSnapshot` payloads.
+const shield = new StampedeShield<CachedResponseSnapshot>(
+  new MemoryCacheAdapter({ maxBytes: 16 * 1024 * 1024 }),
+);
 
 // Next.js App Router (`app/api/products/route.ts`), Bun.serve, or Deno.serve
 export const GET = withWebShield(shield, (req) => fetchProducts(req), {
@@ -514,10 +521,10 @@ export default {
 ```ts
 import { Hono } from "hono";
 import { StampedeShield, MemoryCacheAdapter } from "flight-shield";
-import { withHonoShield } from "flight-shield/http";
+import { withHonoShield, type CachedResponseSnapshot } from "flight-shield/http";
 
 const app = new Hono();
-const shield = new StampedeShield(new MemoryCacheAdapter());
+const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
 
 app.get(
   "/products/:id",
@@ -533,7 +540,7 @@ import { StampedeShield, createRedisAdapter } from "flight-shield";
 import { createHttpShield } from "flight-shield/http";
 
 const http = createHttpShield(
-  new StampedeShield(createRedisAdapter(redis, { prefix: "api:" })),
+  new StampedeShield<Product>(createRedisAdapter(redis, { prefix: "api:" })),
   { ttlMs: 30_000, staleTtlMs: 120_000, onCacheError: (err, op, key) => logger.warn({ err, op, key }) },
 );
 
@@ -686,7 +693,7 @@ A quick `Map` works in a demo, then breaks under real traffic:
 
 ### FAQ
 
-- **Is `flight-shield` distributed across multiple pods?** No. All coordination is process-local. Share cache state across instances by implementing `CacheAdapter` against Redis or Memcached.
+- **Is `flight-shield` distributed across multiple pods?** Process-local coordination (`SingleFlight` and `BatchFlight`) runs in-memory per instance. Share cache state across instances out of the box with `createRedisAdapter()` (`node-redis`, `ioredis`, Upstash) or `TieredCacheAdapter` (`MemoryCacheAdapter` L1 + Redis L2).
 - **Should write operations (`POST`, `PATCH`, `DELETE`) be coalesced?** No. Only coalesce idempotent reads where every waiter expects an identical result.
 - **What happens if `batchFn` returns fewer rows than unique `keys`?** Array responses whose length differs from `keys.length` reject the entire batch cleanly instead of shifting results across callers. Return a `Map<K, V | Error>` when partial keys may be missing.
 - **Why does `softPurge(key)` beat `cache.delete(key)`?** Deleting a key removes the stale fallback, causing the next concurrent read burst to block on a cold miss. `softPurge(key)` keeps the stale value available so readers return immediately while one background refresh updates the store.
@@ -696,7 +703,7 @@ A quick `Map` works in a demo, then breaks under real traffic:
 <details>
 <summary>Agent integration, constraints, and error matrix</summary>
 
-Machine-readable specifications ship inside the published package at [`AGENTS.md`](./AGENTS.md) and [`llms.txt`](./llms.txt).
+Machine-readable API contracts, critical invariants, and canonical snippets for LLMs and coding tools ship inside the published package at [`llms.txt`](./llms.txt).
 
 ### Critical invariants for automated code generation
 

@@ -3,5 +3,6 @@ dist/
 coverage/
 *.tgz
 .opencode/
+AGENTS.md
 benchmarks/real-world/.pgdata/
 benchmarks/real-world/node_modules/

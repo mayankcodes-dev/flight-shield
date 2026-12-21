@@ -670,7 +670,10 @@ export function withFastifyShield<
 /**
  * Creates a reusable HTTP helper bound to a `StampedeShield` instance and
  * shared route defaults (`ttlMs`, `staleTtlMs`, `softTimeoutMs`, `onCacheError`,
- * `waitUntil`, `headerName`, `debugHeaders`).
+ * `waitUntil`, `headerName`, `debugHeaders`, `methods`).
+ *
+ * Note: `web` and `hono` expect a `StampedeShield<CachedResponseSnapshot>`, while
+ * `express` and `fastify` work with any domain payload `StampedeShield<T>`.
  */
 export function createHttpShield<T = CachedResponseSnapshot>(
   shield: StampedeShield<T>,

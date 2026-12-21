@@ -41,6 +41,7 @@ export interface RedisAdapterOptions<T> {
   /**
    * Command dialect used for `set(..., pxMs)`.
    * `'auto'` detects `ioredis` when `typeof client.status === 'string'` and otherwise uses `node-redis`.
+   * Always pass `mode: 'upstash'` explicitly for `@upstash/redis` REST clients.
    * @default 'auto'
    */
   mode?: 'auto' | 'node-redis' | 'ioredis' | 'upstash';

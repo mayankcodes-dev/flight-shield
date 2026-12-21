@@ -12,6 +12,7 @@ export interface TieredCacheAdapterOptions<T> {
   /**
    * Optional ceiling (ms) when writing or backfilling entries into `l1`.
    * Defaults to the remaining `staleExpiry - Date.now()` (on `get`) or full `pxMs` (on `set`).
+   * In multi-instance deployments, sibling pods keep their L1 copy up to `l1TtlCapMs` after another pod calls `softPurge()`.
    * Set to `0` to disable L1 storage temporarily.
    */
   l1TtlCapMs?: number;
