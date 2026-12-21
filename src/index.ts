@@ -10,19 +10,23 @@ export type {
 } from './redis.js';
 export { serializeKey } from './serializer.js';
 export { MemoryCacheAdapter, StampedeShield } from './shield.js';
+export { TieredCacheAdapter } from './tiered.js';
+export type { TieredCacheAdapterOptions } from './tiered.js';
 export {
   defaultSingleFlight,
   singleFlight,
   SingleFlight,
 } from './singleflight.js';
-export type { FlightOptions, FlightResult } from './singleflight.js';
+export type { FlightOptions, FlightResult, SingleFlightStats } from './singleflight.js';
 export type {
   CacheAdapter,
   CacheHitStatus,
   CacheOperation,
+  MemoryCacheAdapterOptions,
   ShieldEnvelope,
   ShieldOptions,
   ShieldResult,
+  ShieldStats,
 } from './shield.js';
 
 export const flightShield = 'flight-shield';

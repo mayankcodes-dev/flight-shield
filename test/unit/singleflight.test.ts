@@ -308,4 +308,92 @@ describe('SingleFlight', () => {
     expect(results.every((v) => v === 'shared-success')).toBe(true);
     expect(warningSpy).not.toHaveBeenCalled();
   });
+
+  it('tracks getStats() across solo, coalesced, failed, timed-out, aborted, and caller-cancelled calls and supports resetStats()', async () => {
+    const sf = new SingleFlight();
+    expect(sf.getStats()).toEqual({
+      totalCalls: 0,
+      executedFlights: 0,
+      coalescedCalls: 0,
+      errors: 0,
+    });
+
+    // Mutating returned snapshot must not affect internal counters.
+    const snap = sf.getStats();
+    snap.totalCalls = 999;
+    expect(sf.getStats().totalCalls).toBe(0);
+
+    // Pre-aborted caller does not enter flight coordination.
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('gone'));
+    await expect(sf.do('pre', async () => 'x', { signal: preAborted.signal })).rejects.toThrow('gone');
+    expect(sf.getStats().totalCalls).toBe(0);
+
+    // Coalesced success (3 callers -> 1 execution, 2 coalesced)
+    const ok = await Promise.all([
+      sf.do('ok', async () => {
+        await new Promise((r) => setTimeout(r, 10));
+        return 'v';
+      }),
+      sf.do('ok', async () => 'v'),
+      sf.do('ok', async () => 'v'),
+    ]);
+    expect(ok).toEqual(['v', 'v', 'v']);
+
+    // Caller-only abort while upstream succeeds must NOT count as upstream error
+    const callerAc = new AbortController();
+    let releaseCallerTest!: (v: string) => void;
+    const gate = new Promise<string>((r) => {
+      releaseCallerTest = r;
+    });
+    const cancelled = sf.do('ok2', () => gate, { signal: callerAc.signal });
+    const survivor = sf.do('ok2', () => gate);
+    callerAc.abort(new Error('caller left'));
+    await expect(cancelled).rejects.toThrow('caller left');
+    releaseCallerTest('survived');
+    await expect(survivor).resolves.toBe('survived');
+
+    // Failed flight counts ONCE even when multiple callers joined
+    await Promise.allSettled([
+      sf.do('fail', async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        throw new Error('boom');
+      }),
+      sf.do('fail', async () => 'unused'),
+    ]);
+
+    // Timeout counts as flight error
+    await expect(
+      sf.do('slow', () => new Promise<string>(() => {}), { timeoutMs: 15 }),
+    ).rejects.toMatchObject({ name: 'TimeoutError' });
+
+    // Explicit abort counts as flight error
+    const aborted = sf.do('ab', () => new Promise<string>(() => {}));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(sf.abort('ab')).toBe(true);
+    await expect(aborted).rejects.toThrow('Flight aborted: ab');
+
+    expect(sf.getStats()).toEqual({
+      totalCalls: 9,
+      executedFlights: 5,
+      coalescedCalls: 4,
+      errors: 3,
+    });
+
+    // Resetting clears counters without breaking an active flight
+    let releaseActive!: (v: string) => void;
+    const activeGate = new Promise<string>((r) => { releaseActive = r; });
+    const activePromise = sf.do('active', () => activeGate);
+    sf.resetStats();
+    expect(sf.getStats()).toEqual({
+      totalCalls: 0,
+      executedFlights: 0,
+      coalescedCalls: 0,
+      errors: 0,
+    });
+    expect(sf.inFlightCount).toBe(1);
+    releaseActive('done');
+    await expect(activePromise).resolves.toBe('done');
+    expect(sf.inFlightCount).toBe(0);
+  });
 });

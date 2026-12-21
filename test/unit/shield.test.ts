@@ -80,6 +80,118 @@ describe('MemoryCacheAdapter', () => {
     expect(cache.size).toBe(0);
     expect(cache.get('exp-a')).toBeUndefined();
     expect(cache.get('exp-b')).toBeUndefined();
+    expect(cache.byteSize).toBe(0);
+  });
+
+  it('validates maxBytes and sizeOf, tracks byteSize accurately, evicts LRU by bytes, and skips oversized entries', async () => {
+    for (const invalid of [0, -10, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new MemoryCacheAdapter({ maxBytes: invalid })).toThrow(RangeError);
+    }
+
+    const mkEnv = <T,>(value: T, pxMs = 1_000) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + pxMs,
+      staleExpiry: Date.now() + pxMs,
+    });
+
+    // Default UTF-8 / JSON byte estimation + custom sizeOf
+    const cache = new MemoryCacheAdapter<string>({ maxEntries: 100, maxBytes: 12 });
+    expect(cache.maxBytes).toBe(12);
+
+    // key 'a' (1B) + '12345' (5B) = 6B
+    cache.set('a', mkEnv('12345'), 1_000);
+    expect(cache.byteSize).toBe(6);
+
+    // key 'b' (1B) + '12345' (5B) = 6B -> total 12B
+    cache.set('b', mkEnv('12345'), 1_000);
+    expect(cache.byteSize).toBe(12);
+
+    // Access 'a' so 'b' becomes LRU
+    expect(cache.get('a')?.value).toBe('12345');
+
+    // Insert 'c' (1B + 4B = 5B) -> evicts 'b', keeps 'a' (6B) + 'c' (5B) = 11B
+    cache.set('c', mkEnv('1234'), 1_000);
+    expect(cache.get('b')).toBeUndefined();
+    expect(cache.get('a')?.value).toBe('12345');
+    expect(cache.get('c')?.value).toBe('1234');
+    expect(cache.byteSize).toBe(11);
+
+    // Overwrite 'a' with an oversized value (1B + 20B = 21B > 12B) -> removes old 'a', skips insert
+    cache.set('a', mkEnv('x'.repeat(20)), 1_000);
+    expect(cache.get('a')).toBeUndefined();
+    expect(cache.byteSize).toBe(5);
+
+    // pxMs === 0 removes entry and updates byteSize
+    cache.set('c', mkEnv('drop'), 0);
+    expect(cache.byteSize).toBe(0);
+
+    // Expired entries are purged before evicting live entries
+    cache.set('exp', mkEnv('123456', 25), 25); // 9B
+    await delay(40);
+    cache.set('live', mkEnv('123456', 1_000), 1_000); // 10B (would evict if expired wasn't purged)
+    expect(cache.size).toBe(1);
+    expect(cache.byteSize).toBe(10);
+    cache.delete('live');
+    expect(cache.byteSize).toBe(0);
+
+    // Delete missing key is safe no-op
+    cache.delete('missing');
+    expect(cache.byteSize).toBe(0);
+
+    // Custom sizeOf validation and accounting
+    const badSizeCache = new MemoryCacheAdapter<string>({
+      maxBytes: 100,
+      sizeOf: () => -1,
+    });
+    expect(() => badSizeCache.set('k', mkEnv('v'), 1_000)).toThrow(RangeError);
+
+    const customCache = new MemoryCacheAdapter<{ payload: string }>({
+      maxBytes: 10,
+      sizeOf: (v) => v.payload.length,
+    });
+    customCache.set('k1', mkEnv({ payload: '123456' }), 1_000);
+    customCache.set('k2', mkEnv({ payload: '123456' }), 1_000);
+    expect(customCache.get('k1')).toBeUndefined();
+    expect(customCache.byteSize).toBe(6);
+    customCache.clear();
+    expect(customCache.byteSize).toBe(0);
+  });
+
+  it('estimates bytes across UTF-8 multi-byte characters and diverse JS types without throwing', () => {
+    const cache = new MemoryCacheAdapter<unknown>({ maxEntries: 50 });
+    const mkEnv = (value: unknown) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + 1_000,
+      staleExpiry: Date.now() + 2_000,
+    });
+
+    // Multi-byte UTF-8: 'é' (2B), '中' (3B), '😀' (4B), unpaired surrogate (3B)
+    cache.set('u', mkEnv('aé中😀\ud800'), 1_000);
+    expect(cache.byteSize).toBe(1 + (1 + 2 + 3 + 4 + 3));
+    cache.clear();
+
+    const circular: Record<string, unknown> = { name: 'loop' };
+    circular.self = circular;
+    const samples: unknown[] = [
+      null,
+      undefined,
+      true,
+      42,
+      123n,
+      Symbol('s'),
+      function sampleFn() {},
+      new ArrayBuffer(8),
+      new Uint8Array(4),
+      { ok: true },
+      circular,
+    ];
+    for (let i = 0; i < samples.length; i += 1) {
+      cache.set(`k${i}`, mkEnv(samples[i]), 1_000);
+    }
+    expect(cache.size).toBe(samples.length);
+    expect(cache.byteSize).toBeGreaterThan(20);
   });
 });
 
@@ -637,5 +749,197 @@ describe('StampedeShield', () => {
     releaseRefresh('v2');
     await flushAsyncWork();
     expect(cache.get('meta')?.value).toBe('v2');
+  });
+
+  it('tracks StampedeShield getStats() / resetStats() across fresh, stale, miss, XFetch, background errors, and cache errors', async () => {
+    const backing = new MemoryCacheAdapter<string>();
+    let failGet = false;
+    let failSet = false;
+    const flakyAdapter = {
+      get: (k: string) => {
+        if (failGet) throw new Error('get boom');
+        return backing.get(k);
+      },
+      set: (k: string, env: { value: string; deltaMs: number; expiry: number; staleExpiry: number }, px: number) => {
+        if (failSet) throw new Error('set boom');
+        backing.set(k, env, px);
+      },
+      delete: (k: string) => backing.delete(k),
+    };
+    const shield = new StampedeShield(flakyAdapter);
+
+    expect(shield.getStats()).toEqual({
+      freshHits: 0,
+      staleHits: 0,
+      misses: 0,
+      backgroundRefreshes: 0,
+      backgroundErrors: 0,
+      cacheErrors: 0,
+      hitRatio: 0,
+    });
+
+    // Miss
+    await shield.getOrSet('s', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000 });
+    // Fresh hit
+    await shield.getOrSet('s', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000, beta: 0 });
+    // Soft purge + stale hit with failing background refresh
+    await shield.softPurge('s');
+    const bgErr = vi.fn();
+    const staleVal = await shield.getOrSet('s', async () => {
+      throw new Error('bg fail');
+    }, { ttlMs: 1_000, staleTtlMs: 5_000, onBackgroundError: bgErr });
+    expect(staleVal).toBe('v1');
+    await flushAsyncWork();
+    expect(bgErr).toHaveBeenCalledTimes(1);
+
+    // Fail-open cache get + set errors
+    failGet = true;
+    failSet = true;
+    const cacheErr = vi.fn();
+    const fallbackVal = await shield.getOrSet('s2', async () => 'fallback', {
+      ttlMs: 1_000,
+      onCacheError: cacheErr,
+    });
+    expect(fallbackVal).toBe('fallback');
+    expect(cacheErr).toHaveBeenCalledTimes(2);
+
+    const stats = shield.getStats();
+    expect(stats.freshHits).toBe(1);
+    expect(stats.staleHits).toBe(1);
+    expect(stats.misses).toBe(2);
+    expect(stats.backgroundRefreshes).toBe(1);
+    expect(stats.backgroundErrors).toBe(1);
+    expect(stats.cacheErrors).toBe(2);
+    expect(stats.hitRatio).toBeCloseTo(0.5);
+
+    // Synchronous throw from mocked singleFlight.do increments backgroundErrors
+    failGet = false;
+    failSet = false;
+    await shield.softPurge('s');
+    const origDo = shield.singleFlight.do.bind(shield.singleFlight);
+    vi.spyOn(shield.singleFlight, 'do').mockImplementationOnce(() => {
+      throw new Error('sync sf fail');
+    });
+    await shield.getOrSet('s', async () => 'never', { ttlMs: 1_000, staleTtlMs: 5_000 });
+    expect(shield.getStats().backgroundErrors).toBe(2);
+    vi.spyOn(shield.singleFlight, 'do').mockImplementation(origDo);
+
+    shield.resetStats();
+    expect(shield.getStats()).toEqual({
+      freshHits: 0,
+      staleHits: 0,
+      misses: 0,
+      backgroundRefreshes: 0,
+      backgroundErrors: 0,
+      cacheErrors: 0,
+      hitRatio: 0,
+    });
+  });
+
+  it('supports softTimeoutMs stale-fallback racing without aborting background refreshes', async () => {
+    const cache = new MemoryCacheAdapter<string>();
+    const shield = new StampedeShield(cache);
+
+    await expect(
+      shield.getOrSet('k', async () => 'v', { softTimeoutMs: -5 }),
+    ).rejects.toThrow(RangeError);
+
+    // Seed and softPurge entry
+    await shield.getOrSet('st', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000 });
+    await shield.softPurge('st');
+
+    // 1. softTimeoutMs: 0 returns stale immediately and refreshes in background
+    let releaseZero!: (v: string) => void;
+    const zeroPromise = shield.getOrSetWithMeta(
+      'st',
+      () => new Promise<string>((r) => { releaseZero = r; }),
+      { ttlMs: 1_000, staleTtlMs: 5_000, softTimeoutMs: 0 },
+    );
+    const zeroRes = await zeroPromise;
+    expect(zeroRes.status).toBe('stale');
+    expect(zeroRes.value).toBe('v1');
+    expect(zeroRes.revalidated).toBe(true);
+    releaseZero('v2');
+    await flushAsyncWork();
+    expect(cache.get('st')?.value).toBe('v2');
+
+    // 2. Fast refresh within softTimeoutMs returns fresh value, coalescing concurrent callers
+    await shield.softPurge('st');
+    let fastCalls = 0;
+    const fastLoader = async (): Promise<string> => {
+      fastCalls += 1;
+      await delay(15);
+      return 'v3-fresh';
+    };
+    const [fastA, fastB] = await Promise.all([
+      shield.getOrSetWithMeta('st', fastLoader, { ttlMs: 1_000, staleTtlMs: 5_000, softTimeoutMs: 200 }),
+      shield.getOrSetWithMeta('st', fastLoader, { ttlMs: 1_000, staleTtlMs: 5_000, softTimeoutMs: 200 }),
+    ]);
+    expect(fastCalls).toBe(1);
+    expect(fastA.status).toBe('fresh');
+    expect(fastA.value).toBe('v3-fresh');
+    expect(fastA.revalidated).toBe(true);
+    expect(fastB.status).toBe('fresh');
+    expect(fastB.value).toBe('v3-fresh');
+    expect(fastB.revalidated).toBe(false);
+
+    // 3. Slow refresh exceeds softTimeoutMs -> returns stale, calls waitUntil, finishes in background
+    await shield.softPurge('st');
+    let releaseSlow!: (v: string) => void;
+    const waitUntilPromises: Array<Promise<unknown>> = [];
+    const slowRes = await shield.getOrSetWithMeta(
+      'st',
+      () => new Promise<string>((r) => { releaseSlow = r; }),
+      {
+        ttlMs: 1_000,
+        staleTtlMs: 5_000,
+        softTimeoutMs: 20,
+        waitUntil: (p) => waitUntilPromises.push(p),
+      },
+    );
+    expect(slowRes.status).toBe('stale');
+    expect(slowRes.value).toBe('v3-fresh');
+    expect(slowRes.revalidated).toBe(true);
+    expect(waitUntilPromises).toHaveLength(1);
+    releaseSlow('v4-after-timeout');
+    await Promise.all(waitUntilPromises);
+    expect(cache.get('st')?.value).toBe('v4-after-timeout');
+
+    // 4. Failing refresh within softTimeoutMs falls back to stale and calls onBackgroundError
+    await shield.softPurge('st');
+    const onBgErr = vi.fn();
+    const failRes = await shield.getOrSetWithMeta(
+      'st',
+      async () => {
+        await delay(5);
+        throw new Error('upstream 503');
+      },
+      { ttlMs: 1_000, staleTtlMs: 5_000, softTimeoutMs: 200, onBackgroundError: onBgErr },
+    );
+    await flushAsyncWork();
+    expect(failRes.status).toBe('stale');
+    expect(failRes.value).toBe('v4-after-timeout');
+    expect(onBgErr).toHaveBeenCalledTimes(1);
+
+    // 5. Caller signal aborting during softTimeoutMs rejects only that caller
+    await shield.softPurge('st');
+    let releaseAbortTest!: (v: string) => void;
+    let loaderAborted = false;
+    const ac = new AbortController();
+    const callerPending = shield.getOrSetWithMeta(
+      'st',
+      (sig) => {
+        sig.addEventListener('abort', () => { loaderAborted = true; });
+        return new Promise<string>((r) => { releaseAbortTest = r; });
+      },
+      { ttlMs: 1_000, staleTtlMs: 5_000, softTimeoutMs: 500, signal: ac.signal },
+    );
+    await flushAsyncWork();
+    ac.abort(new Error('client aborted during soft wait'));
+    await expect(callerPending).rejects.toThrow('client aborted during soft wait');
+    expect(loaderAborted).toBe(false);
+    releaseAbortTest('v5-completed');
+    await flushAsyncWork();
+    expect(cache.get('st')?.value).toBe('v5-completed');
   });
 });

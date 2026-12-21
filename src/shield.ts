@@ -1,6 +1,6 @@
 import type { FlightOptions } from './singleflight.js';
 import { SingleFlight } from './singleflight.js';
-import { cloneValue, validateNonNegativeDuration } from './utils.js';
+import { cloneValue, unrefTimer, validateNonNegativeDuration } from './utils.js';
 
 /**
  * Envelope stored inside a CacheAdapter.
@@ -45,6 +45,45 @@ export interface ShieldResult<T> {
   coalescedCount: number;
   /** `true` when a cache read or write errored and failed open via `onCacheError`. */
   cacheError: boolean;
+}
+
+/**
+ * Snapshot of lifetime telemetry counters returned by `StampedeShield.getStats()`.
+ */
+export interface ShieldStats {
+  /** Requests served with `status: 'fresh'`. */
+  freshHits: number;
+  /** Requests served with `status: 'stale'`. */
+  staleHits: number;
+  /** Requests served via cold/expired foreground upstream load (`status: 'miss'`). */
+  misses: number;
+  /** Background SWR / XFetch refreshes initiated. */
+  backgroundRefreshes: number;
+  /** Background refresh executions that failed or threw synchronously. */
+  backgroundErrors: number;
+  /** Fail-open cache errors handled via `onCacheError` (across `getOrSet*` and `softPurge`). */
+  cacheErrors: number;
+  /** `(freshHits + staleHits) / (freshHits + staleHits + misses)`, or `0` when no requests occurred. */
+  hitRatio: number;
+}
+
+/**
+ * Configuration options for `MemoryCacheAdapter`.
+ */
+export interface MemoryCacheAdapterOptions<T> {
+  /** Maximum number of cached entries (positive safe integer). @default 1_000 */
+  maxEntries?: number;
+  /**
+   * Optional byte-budget ceiling across all cached entries (positive safe integer).
+   * When set, least-recently-used entries are evicted until `byteSize <= maxBytes`,
+   * and single entries exceeding `maxBytes` are skipped cleanly.
+   */
+  maxBytes?: number;
+  /**
+   * Optional custom byte-size estimator per cached value and key.
+   * Defaults to a zero-dependency UTF-8 / JSON size estimator.
+   */
+  sizeOf?: (value: T, key: string) => number;
 }
 
 /**
@@ -127,6 +166,20 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
   shouldCache?: (value: T) => boolean;
 
   /**
+   * Optional soft latency budget (ms) for stale entries (`expiry <= now < staleExpiry`).
+   *
+   * When set, `StampedeShield` starts (or joins) the coalesced refresh without
+   * caller cancellation and waits up to `softTimeoutMs`. If the refresh succeeds
+   * within the budget, the fresh value is returned (`status: 'fresh'`). If the
+   * refresh exceeds `softTimeoutMs` (or fails within the budget), the stale value
+   * is returned immediately (`status: 'stale'`) while the refresh continues in the
+   * background (`waitUntil` / `onBackgroundError`).
+   *
+   * Hard `timeoutMs` continues to control the loader's upstream `AbortSignal`.
+   */
+  softTimeoutMs?: number;
+
+  /**
    * Serverless / edge-runtime hook.  Pass the platform's `waitUntil` function
    * so that background SWR refreshes are kept alive after the HTTP response is
    * sent.  Without this, runtimes like Vercel, Cloudflare Workers and
@@ -147,12 +200,14 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
 interface MemoryEntry<T> {
   envelope: ShieldEnvelope<T>;
   expiresAt: number;
+  bytes: number;
 }
 
 interface NormalizedShieldOptions<T> {
   ttlMs: number | ((value: T) => number);
   staleTtlMs: number;
   beta: number;
+  softTimeoutMs?: number;
   timeoutMs?: number;
   maxFlightWindowMs?: number;
   signal?: AbortSignal;
@@ -181,30 +236,116 @@ function getCallerAbortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
 }
 
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function estimateValueBytes(value: unknown): number {
+  if (value === null || value === undefined) {
+    return 0;
+  }
+  switch (typeof value) {
+    case 'string':
+      return utf8ByteLength(value);
+    case 'boolean':
+      return 4;
+    case 'number':
+      return 8;
+    case 'bigint':
+      return utf8ByteLength(value.toString());
+    case 'symbol':
+      return utf8ByteLength(String(value));
+    case 'function':
+      return utf8ByteLength(value.name);
+    case 'object': {
+      if (value instanceof ArrayBuffer) {
+        return value.byteLength;
+      }
+      if (ArrayBuffer.isView(value)) {
+        return value.byteLength;
+      }
+      try {
+        const serialized = JSON.stringify(value);
+        return serialized === undefined ? 0 : utf8ByteLength(serialized);
+      } catch {
+        return utf8ByteLength(String(value));
+      }
+    }
+    default:
+      return 0;
+  }
+}
+
+function estimateEntryBytes(value: unknown, key: string): number {
+  return utf8ByteLength(key) + estimateValueBytes(value);
+}
+
 /**
  * Bounded in-memory LRU cache implementing `CacheAdapter<T>`.
+ * Supports entry-count bounds (`maxEntries`) and optional byte-budget bounds (`maxBytes` / `sizeOf`).
  */
 export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
   readonly maxEntries: number;
+  readonly maxBytes: number;
+  private readonly sizeOf?: (value: T, key: string) => number;
   private readonly entries = new Map<string, MemoryEntry<T>>();
+  private currentBytes = 0;
 
   constructor(maxEntries?: number);
-  constructor(options?: { maxEntries?: number });
-  constructor(maxEntriesOrOptions: number | { maxEntries?: number } = 1_000) {
-    const maxEntries = typeof maxEntriesOrOptions === 'number'
+  constructor(options?: MemoryCacheAdapterOptions<T>);
+  constructor(maxEntriesOrOptions: number | MemoryCacheAdapterOptions<T> = 1_000) {
+    const isNumber = typeof maxEntriesOrOptions === 'number';
+    const maxEntries = isNumber
       ? maxEntriesOrOptions
       : maxEntriesOrOptions.maxEntries ?? 1_000;
+    const maxBytes = isNumber
+      ? undefined
+      : maxEntriesOrOptions.maxBytes;
+    const sizeOf = isNumber
+      ? undefined
+      : maxEntriesOrOptions.sizeOf;
 
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError('maxEntries must be a positive safe integer');
     }
 
+    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1)) {
+      throw new RangeError('maxBytes must be a positive safe integer');
+    }
+
     this.maxEntries = maxEntries;
+    this.maxBytes = maxBytes ?? Number.POSITIVE_INFINITY;
+    this.sizeOf = sizeOf;
   }
 
   get size(): number {
     this.removeExpired();
     return this.entries.size;
+  }
+
+  /** Total estimated bytes currently stored across non-expired entries. */
+  get byteSize(): number {
+    this.removeExpired();
+    return this.currentBytes;
   }
 
   get(key: string): ShieldEnvelope<T> | undefined {
@@ -214,7 +355,7 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     }
 
     if (entry.expiresAt <= Date.now()) {
-      this.entries.delete(key);
+      this.deleteEntry(key, entry);
       return undefined;
     }
 
@@ -226,39 +367,73 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
   set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): void {
     validateNonNegativeDuration('pxMs', pxMs);
 
+    const existing = this.entries.get(key);
+    if (existing !== undefined) {
+      this.deleteEntry(key, existing);
+    }
+
     if (pxMs === 0) {
-      this.entries.delete(key);
       return;
     }
 
-    this.entries.delete(key);
+    const bytes = this.measureBytes(envelope.value, key);
+    if (bytes > this.maxBytes) {
+      return;
+    }
+
+    if (this.maxBytes !== Number.POSITIVE_INFINITY && this.currentBytes + bytes > this.maxBytes) {
+      this.removeExpired();
+    }
+
     this.entries.set(key, {
       envelope,
       expiresAt: Date.now() + pxMs,
+      bytes,
     });
+    this.currentBytes += bytes;
 
-    while (this.entries.size > this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value as string | undefined;
-      if (oldestKey === undefined) {
+    while (this.entries.size > this.maxEntries || this.currentBytes > this.maxBytes) {
+      const oldest = this.entries.entries().next().value as [string, MemoryEntry<T>] | undefined;
+      if (oldest === undefined) {
         break;
       }
-      this.entries.delete(oldestKey);
+      this.deleteEntry(oldest[0], oldest[1]);
     }
   }
 
   delete(key: string): void {
-    this.entries.delete(key);
+    const existing = this.entries.get(key);
+    if (existing !== undefined) {
+      this.deleteEntry(key, existing);
+    }
   }
 
   clear(): void {
     this.entries.clear();
+    this.currentBytes = 0;
+  }
+
+  private measureBytes(value: T, key: string): number {
+    if (this.sizeOf === undefined) {
+      return estimateEntryBytes(value, key);
+    }
+    const measured = this.sizeOf(value, key);
+    if (!Number.isFinite(measured) || measured < 0) {
+      throw new RangeError('sizeOf must return a finite, non-negative number');
+    }
+    return measured;
+  }
+
+  private deleteEntry(key: string, entry: MemoryEntry<T>): void {
+    this.entries.delete(key);
+    this.currentBytes = Math.max(0, this.currentBytes - entry.bytes);
   }
 
   private removeExpired(): void {
     const now = Date.now();
     for (const [key, entry] of this.entries) {
       if (entry.expiresAt <= now) {
-        this.entries.delete(key);
+        this.deleteEntry(key, entry);
       }
     }
   }
@@ -274,7 +449,14 @@ export class StampedeShield<T> {
   readonly cache: CacheAdapter<T>;
   readonly singleFlight: SingleFlight;
   private readonly backgroundRefreshes = new Map<string, Promise<void>>();
+  private readonly backgroundOutcomes = new Map<string, Promise<LoadOutcome<T>>>();
   private readonly inflightLoadStates = new Map<string, InflightLoadState>();
+  private freshHits = 0;
+  private staleHits = 0;
+  private misses = 0;
+  private backgroundRefreshCount = 0;
+  private backgroundErrorCount = 0;
+  private cacheErrorCount = 0;
 
   constructor(
     cache: CacheAdapter<T> = new MemoryCacheAdapter<T>(),
@@ -282,6 +464,30 @@ export class StampedeShield<T> {
   ) {
     this.cache = cache;
     this.singleFlight = singleFlightInstance;
+  }
+
+  /** Returns a plain snapshot of lifetime cache telemetry counters. */
+  getStats(): ShieldStats {
+    const total = this.freshHits + this.staleHits + this.misses;
+    return {
+      freshHits: this.freshHits,
+      staleHits: this.staleHits,
+      misses: this.misses,
+      backgroundRefreshes: this.backgroundRefreshCount,
+      backgroundErrors: this.backgroundErrorCount,
+      cacheErrors: this.cacheErrorCount,
+      hitRatio: total === 0 ? 0 : (this.freshHits + this.staleHits) / total,
+    };
+  }
+
+  /** Resets lifetime cache telemetry counters without disturbing cache state or in-flight work. */
+  resetStats(): void {
+    this.freshHits = 0;
+    this.staleHits = 0;
+    this.misses = 0;
+    this.backgroundRefreshCount = 0;
+    this.backgroundErrorCount = 0;
+    this.cacheErrorCount = 0;
   }
 
   /**
@@ -339,10 +545,11 @@ export class StampedeShield<T> {
         const shouldRefresh =
           now - safeDelta * normalized.beta * Math.log(safeRandom) >= envelope.expiry;
 
-        const revalidated = shouldRefresh
-          ? this.startBackgroundRefresh(key, loader, normalized)
-          : false;
+        const { initiated: revalidated } = shouldRefresh
+          ? this.ensureBackgroundRefresh(key, loader, normalized)
+          : { initiated: false };
 
+        this.freshHits += 1;
         return {
           value: cloneValue(envelope.value, normalized.clone),
           status: 'fresh',
@@ -354,7 +561,33 @@ export class StampedeShield<T> {
       }
 
       if (now < envelope.staleExpiry) {
-        const revalidated = this.startBackgroundRefresh(key, loader, normalized);
+        const { initiated: revalidated, promise: refreshPromise } =
+          this.ensureBackgroundRefresh(key, loader, normalized);
+
+        if (
+          normalized.softTimeoutMs !== undefined &&
+          normalized.softTimeoutMs > 0 &&
+          refreshPromise !== undefined
+        ) {
+          const outcome = await this.raceSoftTimeout(
+            refreshPromise,
+            normalized.softTimeoutMs,
+            normalized.signal,
+          );
+          if (outcome !== undefined) {
+            this.freshHits += 1;
+            return {
+              value: cloneValue(outcome.value, normalized.clone),
+              status: 'fresh',
+              revalidated,
+              shared: false,
+              coalescedCount: 0,
+              cacheError: outcome.cacheWriteError,
+            };
+          }
+        }
+
+        this.staleHits += 1;
         return {
           value: cloneValue(envelope.value, normalized.clone),
           status: 'stale',
@@ -366,6 +599,7 @@ export class StampedeShield<T> {
       }
     }
 
+    this.misses += 1;
     const flightResult = await this.singleFlight.doWithMeta(
       key,
       (signal) => this.loadAndStore(key, loader, normalized, signal),
@@ -395,6 +629,7 @@ export class StampedeShield<T> {
     }
 
     validateNonNegativeDuration('staleTtlMs', staleTtlMs);
+    validateNonNegativeDuration('softTimeoutMs', options.softTimeoutMs);
     validateNonNegativeDuration('timeoutMs', options.timeoutMs);
     validateNonNegativeDuration('maxFlightWindowMs', options.maxFlightWindowMs);
 
@@ -410,6 +645,7 @@ export class StampedeShield<T> {
       ttlMs,
       staleTtlMs,
       beta,
+      softTimeoutMs: options.softTimeoutMs,
       timeoutMs: options.timeoutMs,
       maxFlightWindowMs: options.maxFlightWindowMs,
       signal: options.signal,
@@ -543,6 +779,7 @@ export class StampedeShield<T> {
       loadState.epoch += 1;
     }
     this.backgroundRefreshes.delete(key);
+    this.backgroundOutcomes.delete(key);
     this.singleFlight.forget(key);
 
     const onCacheError = options?.onCacheError;
@@ -591,13 +828,16 @@ export class StampedeShield<T> {
     }
   }
 
-  private startBackgroundRefresh(
+  private ensureBackgroundRefresh(
     key: string,
     loader: ShieldLoader<T>,
     options: NormalizedShieldOptions<T>,
-  ): boolean {
+  ): { initiated: boolean; promise?: Promise<LoadOutcome<T>> } {
     if (this.backgroundRefreshes.has(key)) {
-      return false;
+      return {
+        initiated: false,
+        promise: this.backgroundOutcomes.get(key),
+      };
     }
 
     let refresh: Promise<LoadOutcome<T>>;
@@ -608,29 +848,97 @@ export class StampedeShield<T> {
         this.backgroundFlightOptions(options),
       );
     } catch (error) {
+      this.backgroundErrorCount += 1;
       void this.reportBackgroundError(key, error, options.onBackgroundError);
-      return false;
+      return { initiated: false };
     }
+
+    this.backgroundRefreshCount += 1;
 
     let work!: Promise<void>;
     work = refresh
       .then(() => undefined)
-      .catch((error: unknown) =>
-        this.reportBackgroundError(key, error, options.onBackgroundError),
-      )
+      .catch((error: unknown) => {
+        this.backgroundErrorCount += 1;
+        return this.reportBackgroundError(key, error, options.onBackgroundError);
+      })
       .finally(() => {
         if (this.backgroundRefreshes.get(key) === work) {
           this.backgroundRefreshes.delete(key);
+          this.backgroundOutcomes.delete(key);
         }
       });
 
     this.backgroundRefreshes.set(key, work);
+    this.backgroundOutcomes.set(key, refresh);
 
     if (options.waitUntil !== undefined) {
       options.waitUntil(work);
     }
 
-    return true;
+    return { initiated: true, promise: refresh };
+  }
+
+  private raceSoftTimeout(
+    refreshPromise: Promise<LoadOutcome<T>>,
+    softTimeoutMs: number,
+    callerSignal: AbortSignal | undefined,
+  ): Promise<LoadOutcome<T> | undefined> {
+    return new Promise<LoadOutcome<T> | undefined>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const cleanup = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (callerSignal !== undefined) {
+          callerSignal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const finish = (value: LoadOutcome<T> | undefined): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+
+      const onAbort = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(getCallerAbortReason(callerSignal!));
+      };
+
+      if (callerSignal !== undefined) {
+        callerSignal.addEventListener('abort', onAbort, { once: true });
+        if (callerSignal.aborted) {
+          onAbort();
+          return;
+        }
+      }
+
+      timer = setTimeout(() => {
+        finish(undefined);
+      }, softTimeoutMs);
+      unrefTimer(timer);
+
+      refreshPromise.then(
+        (outcome) => {
+          finish(outcome);
+        },
+        () => {
+          // Errors are already routed to onBackgroundError via `work`; fall back to stale.
+          finish(undefined);
+        },
+      );
+    });
   }
 
   private async reportBackgroundError(
@@ -655,6 +963,7 @@ export class StampedeShield<T> {
     key: string,
     handler: NonNullable<ShieldOptions<T>['onCacheError']>,
   ): Promise<void> {
+    this.cacheErrorCount += 1;
     try {
       await handler(error, operation, key);
     } catch {

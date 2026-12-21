@@ -51,6 +51,7 @@ describe('integration: built ESM/CJS package, examples, and event-loop lifecycle
       'MemoryCacheAdapter',
       'SingleFlight',
       'StampedeShield',
+      'TieredCacheAdapter',
       'createRedisAdapter',
       'defaultSingleFlight',
       'flightShield',

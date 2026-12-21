@@ -36,6 +36,20 @@ export interface FlightResult<T> {
   coalescedCount: number;
 }
 
+/**
+ * Snapshot of lifetime counters returned by `SingleFlight.getStats()`.
+ */
+export interface SingleFlightStats {
+  /** Total `.do()` / `.doWithMeta()` / `.wrap()` invocations entering coordination. */
+  totalCalls: number;
+  /** Upstream `fn` executions started. */
+  executedFlights: number;
+  /** Calls that joined an already-active flight. */
+  coalescedCalls: number;
+  /** Failed or timed-out upstream flights (counted once per failed flight). */
+  errors: number;
+}
+
 interface FlightEntry<T> {
   controller: AbortController;
   signal: AbortSignal;
@@ -62,10 +76,32 @@ function getCallerAbortReason(signal: AbortSignal): unknown {
  */
 export class SingleFlight {
   private readonly inflight = new Map<string, FlightEntry<unknown>>();
+  private totalCalls = 0;
+  private executedFlights = 0;
+  private coalescedCalls = 0;
+  private flightErrors = 0;
 
   /** Number of active keys currently in flight. */
   get inFlightCount(): number {
     return this.inflight.size;
+  }
+
+  /** Returns a plain snapshot of lifetime flight counters. */
+  getStats(): SingleFlightStats {
+    return {
+      totalCalls: this.totalCalls,
+      executedFlights: this.executedFlights,
+      coalescedCalls: this.coalescedCalls,
+      errors: this.flightErrors,
+    };
+  }
+
+  /** Resets lifetime flight counters without disturbing active in-flight work. */
+  resetStats(): void {
+    this.totalCalls = 0;
+    this.executedFlights = 0;
+    this.coalescedCalls = 0;
+    this.flightErrors = 0;
   }
 
   /** Executes `fn` once per active `key` and returns value plus coalescing metadata. */
@@ -82,12 +118,16 @@ export class SingleFlight {
       return Promise.reject(getCallerAbortReason(callerSignal));
     }
 
+    this.totalCalls += 1;
+
     const current = this.inflight.get(key) as FlightEntry<T> | undefined;
     if (current !== undefined) {
+      this.coalescedCalls += 1;
       current.callers += 1;
       return this.resultFor(current, options, callerSignal);
     }
 
+    this.executedFlights += 1;
     const entry = this.createEntry(fn, options);
     this.inflight.set(key, entry as FlightEntry<unknown>);
     this.installWindowTimer(key, entry, options?.maxFlightWindowMs);
@@ -101,11 +141,16 @@ export class SingleFlight {
     }
 
     // Cleanup on settlement clears both inflight entry and timeout timer.
-    const onSettled = (): void => {
+    const onResolved = (): void => {
       this.clearTimeoutTimer(entry);
       this.removeEntry(key, entry);
     };
-    void entry.promise.then(onSettled, onSettled);
+    const onRejected = (): void => {
+      this.flightErrors += 1;
+      this.clearTimeoutTimer(entry);
+      this.removeEntry(key, entry);
+    };
+    void entry.promise.then(onResolved, onRejected);
 
     return this.resultFor(entry, options, callerSignal);
   }

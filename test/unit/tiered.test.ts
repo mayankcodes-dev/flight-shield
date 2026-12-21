@@ -1,0 +1,137 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MemoryCacheAdapter,
+  TieredCacheAdapter,
+  type CacheAdapter,
+  type CacheOperation,
+  type ShieldEnvelope,
+} from '../../src/index.js';
+
+function makeEnvelope<T>(value: T, ttlMs = 1_000, staleTtlMs = 2_000): ShieldEnvelope<T> {
+  const expiry = Date.now() + ttlMs;
+  return {
+    value,
+    deltaMs: 5,
+    expiry,
+    staleExpiry: expiry + staleTtlMs,
+  };
+}
+
+describe('TieredCacheAdapter', () => {
+  it('validates l1TtlCapMs and pxMs', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    const l2 = new MemoryCacheAdapter<string>();
+    expect(() => new TieredCacheAdapter({ l1, l2, l1TtlCapMs: -1 })).toThrow(RangeError);
+    expect(() => new TieredCacheAdapter({ l1, l2, l1TtlCapMs: Number.NaN })).toThrow(RangeError);
+
+    const tiered = new TieredCacheAdapter({ l1, l2 });
+    await expect(tiered.set('k', makeEnvelope('v'), -1)).rejects.toThrow(RangeError);
+  });
+
+  it('serves L1 hits without touching L2 and backfills L1 from L2 capped by l1TtlCapMs', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    const l2Backing = new MemoryCacheAdapter<string>();
+    const l2Get = vi.fn((key: string) => l2Backing.get(key));
+    const l2Set = vi.fn((key: string, env: ShieldEnvelope<string>, pxMs: number) => l2Backing.set(key, env, pxMs));
+    const l2Delete = vi.fn((key: string) => l2Backing.delete(key));
+    const l2: CacheAdapter<string> = { get: l2Get, set: l2Set, delete: l2Delete };
+
+    const l1SetSpy = vi.spyOn(l1, 'set');
+    const tiered = new TieredCacheAdapter({ l1, l2, l1TtlCapMs: 500 });
+    expect(tiered.l1TtlCapMs).toBe(500);
+
+    // Seed L2 directly (simulating another pod)
+    const env = makeEnvelope('from-l2', 1_000, 4_000);
+    l2Backing.set('hot', env, 5_000);
+
+    // L1 miss -> reads L2 -> backfills L1 capped at 500ms
+    expect(await tiered.get('hot')).toEqual(env);
+    expect(l2Get).toHaveBeenCalledTimes(1);
+    expect(l1SetSpy).toHaveBeenCalledWith('hot', env, 500);
+
+    // Subsequent read hits L1 directly -> zero extra L2 calls
+    expect(await tiered.get('hot')).toEqual(env);
+    expect(l2Get).toHaveBeenCalledTimes(1);
+
+    // Set writes capped L1 + full L2
+    const env2 = makeEnvelope('written', 2_000, 3_000);
+    await tiered.set('w', env2, 5_000);
+    expect(l1SetSpy).toHaveBeenCalledWith('w', env2, 500);
+    expect(l2Set).toHaveBeenCalledWith('w', env2, 5_000);
+
+    // pxMs === 0 deletes from both tiers
+    await tiered.set('w', env2, 0);
+    expect(l1.get('w')).toBeUndefined();
+    expect(l2Backing.get('w')).toBeUndefined();
+
+    // Missing key returns undefined
+    expect(await tiered.get('missing')).toBeUndefined();
+
+    // Delete clears both tiers
+    await tiered.delete('hot');
+    expect(l1.get('hot')).toBeUndefined();
+    expect(l2Backing.get('hot')).toBeUndefined();
+    expect(l2Delete).toHaveBeenCalledWith('hot');
+  });
+
+  it('does not extend expired L2 entries during backfill and respects l1TtlCapMs: 0', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    const l2 = new MemoryCacheAdapter<string>();
+    const l1Set = vi.spyOn(l1, 'set');
+
+    const tiered = new TieredCacheAdapter({ l1, l2 });
+    const alreadyExpired: ShieldEnvelope<string> = {
+      value: 'old',
+      deltaMs: 1,
+      expiry: 0,
+      staleExpiry: Date.now() - 50,
+    };
+    l2.set('exp', alreadyExpired, 5_000);
+    expect(await tiered.get('exp')).toEqual(alreadyExpired);
+    expect(l1Set).not.toHaveBeenCalled();
+
+    const l1Disabled = new TieredCacheAdapter({ l1, l2, l1TtlCapMs: 0 });
+    const freshEnv = makeEnvelope('fresh', 1_000, 2_000);
+    await l1Disabled.set('no-l1', freshEnv, 3_000);
+    expect(l1Set).not.toHaveBeenCalled();
+    expect(l2.get('no-l1')).toEqual(freshEnv);
+    expect(await l1Disabled.get('no-l1')).toEqual(freshEnv);
+    expect(l1Set).not.toHaveBeenCalled();
+  });
+
+  it('rethrows L2 errors without onL2Error and fails open to L1 when onL2Error is provided', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    const failingL2: CacheAdapter<string> = {
+      async get() {
+        throw new Error('redis get down');
+      },
+      async set() {
+        throw new Error('redis set down');
+      },
+      async delete() {
+        throw new Error('redis del down');
+      },
+    };
+
+    const strict = new TieredCacheAdapter({ l1, l2: failingL2 });
+    await expect(strict.get('k')).rejects.toThrow('redis get down');
+    await expect(strict.set('k', makeEnvelope('v'), 1_000)).rejects.toThrow('redis set down');
+    await expect(strict.delete('k')).rejects.toThrow('redis del down');
+
+    const onL2Error = vi.fn((_err: unknown, _op: CacheOperation, _key: string) => {
+      throw new Error('logger threw too');
+    });
+    const resilient = new TieredCacheAdapter({ l1, l2: failingL2, onL2Error });
+
+    expect(await resilient.get('k')).toBeUndefined();
+    await resilient.set('k', makeEnvelope('l1-kept'), 1_000);
+    expect(l1.get('k')?.value).toBe('l1-kept');
+    // L1 hit succeeds silently even while L2 is down
+    expect((await resilient.get('k'))?.value).toBe('l1-kept');
+    await resilient.delete('k');
+    expect(l1.get('k')).toBeUndefined();
+
+    expect(onL2Error).toHaveBeenCalledTimes(3);
+    expect(onL2Error.mock.calls.map((c) => c[1])).toEqual(['get', 'set', 'delete']);
+  });
+});
