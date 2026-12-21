@@ -8,6 +8,8 @@ node examples/01-thundering-herd-demo.mjs
 node examples/02-swr-xfetch-and-soft-purge.mjs
 node examples/03-n-plus-one-batching.mjs
 node examples/04-redis-fail-open-and-meta.mjs
+node examples/05-http-server-redis.mjs
+node examples/06-tiered-cache-and-stats.mjs
 ```
 
 ## Included Scripts
@@ -18,5 +20,7 @@ node examples/04-redis-fail-open-and-meta.mjs
 | [02-swr-xfetch-and-soft-purge.mjs](./02-swr-xfetch-and-soft-purge.mjs) | `StampedeShield` dynamic `ttlMs`, `shouldCache`, `softPurge()`, and `waitUntil` |
 | [03-n-plus-one-batching.mjs](./03-n-plus-one-batching.mjs) | `BatchFlight` deduplicating N+1 loads into 1 batched `Map` lookup with partial missing keys |
 | [04-redis-fail-open-and-meta.mjs](./04-redis-fail-open-and-meta.mjs) | `createRedisAdapter()` + fail-open `onCacheError` fallback + `getOrSetWithMeta()` telemetry |
+| [05-http-server-redis.mjs](./05-http-server-redis.mjs) | `flight-shield/http` + loopback `node:http` + `createRedisAdapter()` + `X-Cache` headers + `PATCH` `softPurge()` + fail-open Redis outage |
+| [06-tiered-cache-and-stats.mjs](./06-tiered-cache-and-stats.mjs) | `TieredCacheAdapter` (L1 `MemoryCacheAdapter` with `maxBytes` + L2 Redis) + `softTimeoutMs` + `getStats()` |
 
-See the main [README](../README.md#reference) for full Next.js App Router (`unstable_after`), Cloudflare Workers (`ctx.waitUntil`), Express/Redis, and GraphQL context patterns.
+See the main [README](../README.md#reference) for full Next.js App Router (`unstable_after`), Cloudflare Workers (`ctx.waitUntil`), Hono, Express, Fastify, Bun, Deno, and GraphQL context patterns.

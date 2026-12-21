@@ -1,6 +1,6 @@
 # <img src="./assets/logo.svg" alt="" width="32" height="32" align="absmiddle" /> flight-shield
 
-`flight-shield` helps protect Node.js services from redundant upstream I/O by coalescing concurrent identical requests, guarding caches against stampedes, and micro-batching sequential reads. It has zero runtime dependencies, targets Node.js 20+, and ships ESM and CJS builds with TypeScript types.
+`flight-shield` protects JavaScript and TypeScript services across **Node.js 20+, Bun, Deno 2, Cloudflare Workers, and Vercel Edge** from redundant upstream I/O by coalescing concurrent requests, guarding caches against stampedes, micro-batching N+1 reads, and wrapping HTTP routes in 3 lines. Zero runtime dependencies, zero Node-only imports, ESM + CJS with full TypeScript parity.
 
 ## Quick start
 
@@ -13,9 +13,11 @@ import {
   singleFlight,
   StampedeShield,
   MemoryCacheAdapter,
+  TieredCacheAdapter,
   createRedisAdapter,
   BatchFlight,
 } from "flight-shield";
+import { withWebShield } from "flight-shield/http";
 
 // 1. Coalesce concurrent identical calls into one upstream execution
 const user = await singleFlight.do(
@@ -23,19 +25,30 @@ const user = await singleFlight.do(
   (signal) => db.getUser(id, signal),
 );
 
-// 2. Cache with SWR + XFetch (in-memory or Redis in 2 lines)
-const shield = new StampedeShield(new MemoryCacheAdapter());
-// const shield = new StampedeShield(createRedisAdapter(redisClient));
+// 2. SWR + XFetch cache (Memory with maxBytes, Redis in 2 lines, or L1+L2 tiered)
+const shield = new StampedeShield(
+  new TieredCacheAdapter({
+    l1: new MemoryCacheAdapter({ maxEntries: 1_000, maxBytes: 16 * 1024 * 1024 }),
+    l2: createRedisAdapter(redisClient, { prefix: "app:" }),
+  }),
+);
 const product = await shield.getOrSet(
   `product:${id}`,
   (signal) => db.getProduct(id, signal),
-  { ttlMs: 30_000, staleTtlMs: 120_000 },
+  { ttlMs: 30_000, staleTtlMs: 120_000, softTimeoutMs: 150 },
 );
 
-// 3. Collect individual loads in a window into one batch request
+// 3. Protect HTTP routes in 3 lines (Next.js, Workers, Bun, Deno, Hono, Express, Fastify)
+export const GET = withWebShield(shield, (req) => fetchProductResponse(req), {
+  ttlMs: 30_000,
+  staleTtlMs: 120_000,
+  onCacheError: (err, op, key) => logger.warn({ err, op, key }),
+});
+
+// 4. Collect individual loads in a window into one capped batch request
 const userBatch = new BatchFlight<number, User>(
   (ids, signal) => db.getUsersByIds(ids, signal),
-  { maxBatchSize: 50, maxWindowMs: 10 },
+  { maxBatchSize: 50, maxConcurrentBatches: 4, maxWindowMs: 10 },
 );
 const alice = await userBatch.load(1);
 ```
@@ -91,6 +104,8 @@ Collapses concurrent calls sharing the same string `key` into a single execution
 ```ts
 class SingleFlight {
   get inFlightCount(): number;
+  getStats(): SingleFlightStats; // { totalCalls, executedFlights, coalescedCalls, errors }
+  resetStats(): void;
   do<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<T>;
   doWithMeta<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<FlightResult<T>>;
   wrap<Args extends unknown[], T>(
@@ -172,6 +187,8 @@ class StampedeShield<T> {
   readonly singleFlight: SingleFlight;
 
   constructor(cache?: CacheAdapter<T>, singleFlightInstance?: SingleFlight);
+  getStats(): ShieldStats; // { freshHits, staleHits, misses, backgroundRefreshes, backgroundErrors, cacheErrors, hitRatio }
+  resetStats(): void;
   getOrSet(
     key: string,
     loader: (signal: AbortSignal) => Promise<T>,
@@ -192,6 +209,7 @@ class StampedeShield<T> {
 |---|---|---|---|
 | `ttlMs` | `number \| ((value: T) => number)` | `60_000` | Fresh lifetime in ms. Function form computes TTL after `loader` resolves; returning `0` skips caching; returning negative or non-finite throws `RangeError`. |
 | `staleTtlMs` | `number` | `0` | Additional stale-serving window in ms after `ttlMs`. Total store lifetime passed to `CacheAdapter.set` is `resolvedTtlMs + staleTtlMs`. |
+| `softTimeoutMs` | `number` | `undefined` | Soft latency budget (ms) for stale entries. Waits up to `softTimeoutMs` for a coalesced refresh to return fresh data; if slow or failing, serves stale immediately while the refresh continues in background (`waitUntil` / `onBackgroundError`). |
 | `beta` | `number` | `1` | XFetch aggressiveness (`0` disables probabilistic early refresh). Finite and `>= 0`. |
 | `shouldCache` | `(value: T) => boolean` | `undefined` | Evaluated after `loader` resolves. Returning `false` returns `value` to callers without storing it in `cache`. |
 | `waitUntil` | `(promise: Promise<unknown>) => void` | `undefined` | Receives background refresh promises so serverless runtimes (Cloudflare Workers, Vercel, Next.js `unstable_after`) do not terminate refreshes early. |
@@ -315,7 +333,29 @@ Contract for custom adapters:
 - Always expire stored entries using `pxMs` (equal to `ttlMs + staleTtlMs`), not `envelope.expiry`. Using `envelope.expiry` drops stale entries before the stale window runs.
 - Return `undefined` or `null` on a miss.
 
-`MemoryCacheAdapter<T>`: bounded LRU cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries })`, default `1_000`, positive safe integer). `cache.size` evicts expired entries before returning count; `.get(key)` promotes the entry to most-recently-used; `.clear()` removes all entries.
+`MemoryCacheAdapter<T>`: bounded LRU cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries?, maxBytes?, sizeOf? })`). Defaults to `maxEntries: 1_000` and unbounded `maxBytes`. When `maxBytes` is set, entries are evicted least-recently-used until `byteSize <= maxBytes` (purging expired entries first), and single entries larger than `maxBytes` are skipped cleanly. Defaults to a zero-allocation UTF-8 / JSON size estimator (`sizeOf` overrides it). Exposes `.size`, `.byteSize`, `.maxEntries`, `.maxBytes`, `.get()`, `.set()`, `.delete()`, and `.clear()`.
+
+### L1 + L2 tiered cache (`TieredCacheAdapter`)
+
+Compose a fast process-local L1 cache (`MemoryCacheAdapter`) in front of a shared L2 cache (`createRedisAdapter`) to eliminate Redis round-trips on hot keys while staying resilient to L2 outages:
+
+```ts
+import {
+  StampedeShield,
+  TieredCacheAdapter,
+  MemoryCacheAdapter,
+  createRedisAdapter,
+} from "flight-shield";
+
+const shield = new StampedeShield(
+  new TieredCacheAdapter({
+    l1: new MemoryCacheAdapter({ maxEntries: 1_000, maxBytes: 16 * 1024 * 1024 }),
+    l2: createRedisAdapter(redisClient, { prefix: "app:" }),
+    l1TtlCapMs: 30_000, // cap L1 backfill/write TTL; never extends expired L2 entries
+    onL2Error: (err, op, key) => logger.warn({ err, op, key }), // fail open to L1
+  }),
+);
+```
 
 ### Redis adapter (2-line setup via `createRedisAdapter`)
 
@@ -439,60 +479,69 @@ serializeKey(new Set([1, "1"])); // distinct: number:1 vs string:"1"
 </details>
 
 <details>
-<summary>Framework and runtime recipes — HTTP APIs, Next.js, Cloudflare Workers, GraphQL</summary>
+<summary>flight-shield/http — 3-line wrappers for Web, Next.js, Cloudflare Workers, Bun, Deno, Hono, Express, Fastify</summary>
 
-### Next.js App Router (`unstable_after` + `softPurge`)
+`flight-shield/http` is a zero-dependency, zero-peerDep subpath export built on pure Web Standard APIs. It automatically bypasses non-`GET`/`HEAD` requests, caches `2xx` responses (skipping `Cache-Control: private` and `no-store`), strips `set-cookie`/`set-cookie2`, stores JSON-serializable response snapshots (UTF-8 / chunked base64, null-body safe for `204`/`304`/`HEAD`) so concurrent callers never hit `Body already read` and Redis/Upstash adapters work seamlessly, emits `X-Cache: FRESH | STALE | MISS`, wires cancellation signals and `waitUntil`, and fails open with `onCacheError`.
 
-```ts
-import { unstable_after as waitUntil } from "next/server";
-import { StampedeShield } from "flight-shield";
-import { redisAdapter } from "@/lib/cache";
-
-const productShield = new StampedeShield(redisAdapter);
-
-export async function getProduct(id: string) {
-  return productShield.getOrSet(
-    `product:${id}`,
-    (signal) => fetch(`https://api.internal/products/${id}`, { signal }).then((r) => r.json()),
-    {
-      ttlMs: 30_000,
-      staleTtlMs: 300_000,
-      waitUntil,
-      shouldCache: (p) => p !== null,
-      clone: true,
-    },
-  );
-}
-
-export async function updateProduct(id: string, patch: unknown) {
-  await db.products.update(id, patch);
-  await productShield.softPurge(`product:${id}`);
-}
-```
-
-### Cloudflare Workers (`ctx.waitUntil`)
+### Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve (`withWebShield`)
 
 ```ts
 import { StampedeShield, MemoryCacheAdapter } from "flight-shield";
+import { withWebShield } from "flight-shield/http";
 
-const isolateShield = new StampedeShield(new MemoryCacheAdapter(500));
+const shield = new StampedeShield(new MemoryCacheAdapter({ maxBytes: 16 * 1024 * 1024 }));
 
+// Next.js App Router (`app/api/products/route.ts`), Bun.serve, or Deno.serve
+export const GET = withWebShield(shield, (req) => fetchProducts(req), {
+  ttlMs: 30_000,
+  staleTtlMs: 120_000,
+  softTimeoutMs: 150,
+  debugHeaders: true, // optional: X-Cache-Revalidated, X-Flight-Shared, X-Flight-Coalesced, X-Cache-Error
+  onCacheError: (err, op, key) => console.warn(op, key, err),
+});
+
+// Cloudflare Workers (auto-detects ctx.waitUntil)
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const key = new URL(request.url).pathname;
-    const data = await isolateShield.getOrSet(
-      `route:${key}`,
-      (signal) => fetchOrigin(key, signal),
-      {
-        ttlMs: 15_000,
-        staleTtlMs: 120_000,
-        waitUntil: ctx.waitUntil.bind(ctx),
-        onBackgroundError: (err, k) => console.warn("SWR refresh failed", k, err),
-      },
-    );
-    return Response.json(data);
-  },
+  fetch: withWebShield(shield, (req, env, ctx) => handleRequest(req, env, ctx), {
+    ttlMs: 15_000,
+    staleTtlMs: 120_000,
+  }),
 };
+```
+
+### Hono (`withHonoShield`)
+
+```ts
+import { Hono } from "hono";
+import { StampedeShield, MemoryCacheAdapter } from "flight-shield";
+import { withHonoShield } from "flight-shield/http";
+
+const app = new Hono();
+const shield = new StampedeShield(new MemoryCacheAdapter());
+
+app.get(
+  "/products/:id",
+  withHonoShield(shield, { ttlMs: 30_000, staleTtlMs: 120_000 }),
+  async (c) => c.json(await db.getProduct(c.req.param("id"))),
+);
+```
+
+### Express & Fastify (`withExpressShield` / `withFastifyShield` / `createHttpShield`)
+
+```ts
+import { StampedeShield, createRedisAdapter } from "flight-shield";
+import { createHttpShield } from "flight-shield/http";
+
+const http = createHttpShield(
+  new StampedeShield(createRedisAdapter(redis, { prefix: "api:" })),
+  { ttlMs: 30_000, staleTtlMs: 120_000, onCacheError: (err, op, key) => logger.warn({ err, op, key }) },
+);
+
+// Express — automatically aborts caller on res.on('close') without killing shared loads
+app.get("/products/:id", http.express((req, signal) => db.getProduct(req.params.id, signal)));
+
+// Fastify
+fastify.get("/products/:id", http.fastify((req, signal) => db.getProduct(req.params.id, signal)));
 ```
 
 ### GraphQL / Request-scoped `BatchFlight` (eliminating N+1 without cross-user leakage)
@@ -549,9 +598,11 @@ A quick `Map` works in a demo, then breaks under real traffic:
 | Feature | `flight-shield` | `dataloader` | `async-cache-dedupe` | `bentocache` |
 |---|---|---|---|---|
 | Runtime dependencies | `0` | `0` | `1+` (cache/store deps) | Multi-driver |
-| In-flight `SingleFlight` coalescing | Built-in (`forget`, `abort`, `clone`, `timeoutMs`, per-caller `signal`) | Per-request cache only | Built-in | Built-in |
-| SWR + XFetch probabilistic early refresh | Built-in + `softPurge` + `waitUntil` + `onCacheError` + `createRedisAdapter` | No | SWR only (no XFetch) | Grace periods (no XFetch) |
-| Windowed N+1 micro-batching | Built-in (`BatchFlight`) | Built-in | No | No |
+| Universal runtimes (Node 20+, Bun, Deno, Edge) | Zero Node-only imports + pure Web-API smoke suite | Node-focused | Node-focused | Node-focused |
+| In-flight `SingleFlight` coalescing | Built-in (`forget`, `abort`, `clone`, `timeoutMs`, per-caller `signal`, `getStats`) | Per-request cache only | Built-in | Built-in |
+| SWR + XFetch + `softTimeoutMs` + `TieredCacheAdapter` | Built-in + `maxBytes` LRU + `softPurge` + `waitUntil` + `onCacheError` + `createRedisAdapter` | No | SWR only (no XFetch) | Tiered + grace (no XFetch) |
+| 3-line HTTP route wrapper (`flight-shield/http`) | Built-in (Web, Next.js, Workers, Hono, Express, Fastify) | No | No | No |
+| Windowed N+1 micro-batching | Built-in (`BatchFlight` + `maxConcurrentBatches`) | Built-in | No | No |
 | Circular / `BigInt` / `Set` / `Map` key serializer | Built-in (`serializeKey`) | `cacheKeyFn` | Custom serialize | String keys |
 
 ### Tuning `StampedeShield` (`ttlMs`, `staleTtlMs`, `beta`)
@@ -563,11 +614,17 @@ A quick `Map` works in a demo, then breaks under real traffic:
 
 ### Exports and runtime compatibility
 
-| Target | Entry | Types | Notes |
+| Entry / Runtime | Import / Target | Types | Verified |
 |---|---|---|---|
-| ESM (`import`) | `./dist/index.js` | `./dist/index.d.ts` | `"type": "module"`, Node.js `>= 20.0.0` |
-| CommonJS (`require`) | `./dist/index.cjs` | `./dist/index.d.cts` | Verified via `@arethetypeswrong/cli` |
-| Tree-shaking | — | — | `"sideEffects": false` |
+| `flight-shield` (ESM) | `./dist/index.js` | `./dist/index.d.ts` | `publint` + `attw` (`node10`, `node16`, `bundler`) |
+| `flight-shield` (CJS) | `./dist/index.cjs` | `./dist/index.d.cts` | `publint` + `attw` (`node10`, `node16`, `bundler`) |
+| `flight-shield/http` (ESM) | `./dist/http.js` | `./dist/http.d.ts` | `publint` + `attw` (`node10`, `node16`, `bundler`) |
+| `flight-shield/http` (CJS) | `./dist/http.cjs` | `./dist/http.d.cts` | `publint` + `attw` (`node10`, `node16`, `bundler`) |
+| Node.js 20 / 22 / 24 | ESM + CJS | Yes | CI matrix (`unit`, `integration`, coverage) |
+| Bun | ESM + Web APIs | Yes | Smoke suite (`scripts/runtime-smoke.mjs`) |
+| Deno 2 | ESM + Web APIs | Yes | Smoke suite (`scripts/runtime-smoke.mjs`) |
+| Cloudflare Workers / Vercel Edge | Zero Node-only imports | Yes | Static check + numeric-timer edge smoke mode |
+| Tree-shaking | `"sideEffects": false` | — | Verified |
 
 ### FAQ
 
@@ -609,6 +666,19 @@ Machine-readable specifications ship inside the published package at [`AGENTS.md
 <details>
 <summary>Benchmarks, tests, and package verification</summary>
 
+### Capped-pool contention benchmark (`npm run bench:pool`)
+
+Measured with `node benchmarks/pool-contention.bench.mjs` on Node.js v26.13.1 (x64-win32), 200 concurrent callers competing for a bounded DB pool (`maxConnections: 10`, `query: 25ms`, `acquireTimeout: 150ms`, simulated Redis L2 RTT `2ms`):
+
+| Strategy | DB queries | Redis L2 reads | Failures | Avg wait | p50 | p95 | p99 | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unguarded pool | 50 | 0 | 150 | 60.5 ms | 161.91 ms | 162.45 ms | 162.78 ms | 163.23 ms |
+| `SingleFlight` | 1 | 0 | 0 | 0.0 ms | 28.90 ms | 28.98 ms | 28.99 ms | 30.00 ms |
+| `StampedeShield` SWR (post-`softPurge`) | 1 | 200 | 0 | 0.0 ms | 8.73 ms | 8.77 ms | 8.77 ms | 10.24 ms |
+| `TieredCacheAdapter` (L1 + Redis L2) | 0 | 0 | 0 | 0.0 ms | 0.66 ms | 0.95 ms | 0.99 ms | 1.31 ms |
+
+### Mitata microbenchmark (`npm run bench`)
+
 Measured with [mitata](https://github.com/evanwashere/mitata) (`node --expose-gc benchmarks/coalesce.bench.mjs`) on Node.js v26.13.1 (x64-win32), AMD Ryzen 5 5600H, 200 concurrent callers, 10 ms simulated upstream I/O:
 
 | Measurement | Without coalescing | With `SingleFlight` | Delta |
@@ -632,7 +702,10 @@ npm run test:integration # cross-module HTTP, Redis, batch, and dist integration
 npm run test:coverage    # unified unit + integration suite with V8 coverage gates
 npm run check:exports    # publint validation
 npm run check:types      # publint + @arethetypeswrong/cli tarball check
+npm run check:universal  # verify zero Node-only imports in dist/ bundles
+npm run smoke            # pure Web-API + numeric-timer edge smoke suite
 npm run bench            # build + mitata coalescing benchmark
+npm run bench:pool       # build + bounded DB pool contention benchmark
 ```
 
 </details>

@@ -1,8 +1,10 @@
 # flight-shield
 
-> Zero-dependency Node.js / TypeScript toolkit for concurrent request coalescing (`SingleFlight`), stampede-proof SWR caching (`StampedeShield`), adaptive micro-batching (`BatchFlight`), and deterministic key serialization (`serializeKey`). Node >= 20, ESM + CJS.
+> Universal zero-dependency JS/TS toolkit for concurrent request coalescing (`SingleFlight`), stampede-proof SWR caching (`StampedeShield`, `TieredCacheAdapter`, `MemoryCacheAdapter` with `maxBytes`), adaptive micro-batching (`BatchFlight`), deterministic key serialization (`serializeKey`), and 3-line HTTP route wrappers (`flight-shield/http`). Node >= 20, Bun, Deno 2, Cloudflare Workers, Vercel Edge. ESM + CJS.
 
 ## Exports
+
+### `flight-shield`
 
 ```ts
 import {
@@ -11,6 +13,7 @@ import {
   singleFlight,
   StampedeShield,
   MemoryCacheAdapter,
+  TieredCacheAdapter,
   createRedisAdapter,
   BatchFlight,
   serializeKey,
@@ -20,16 +23,42 @@ import {
 import type {
   FlightOptions,
   FlightResult,
+  SingleFlightStats,
   ShieldEnvelope,
   CacheAdapter,
   CacheHitStatus,
   CacheOperation,
+  MemoryCacheAdapterOptions,
+  TieredCacheAdapterOptions,
   RedisAdapterOptions,
   RedisClientLike,
   ShieldOptions,
   ShieldResult,
+  ShieldStats,
   BatchOptions,
 } from "flight-shield";
+```
+
+### `flight-shield/http`
+
+```ts
+import {
+  createHttpShield,
+  defaultHttpKey,
+  withWebShield,
+  withHonoShield,
+  withExpressShield,
+  withFastifyShield,
+} from "flight-shield/http";
+
+import type {
+  CacheHeaderValue,
+  CachedResponseSnapshot,
+  HttpShieldBaseOptions,
+  WebShieldOptions,
+  ExpressShieldOptions,
+  FastifyShieldOptions,
+} from "flight-shield/http";
 ```
 
 ## Quick API Reference
@@ -37,94 +66,62 @@ import type {
 ### 1. SingleFlight (`singleFlight` / `defaultSingleFlight` / `new SingleFlight()`)
 
 - `inFlightCount: number` — active in-flight key count.
-- `do<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<T>`
-- `doWithMeta<T>(key: string, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<FlightResult<T>>` (`{ value, shared, coalescedCount }`)
-- `wrap<Args extends unknown[], T>(fn: (...args: Args) => Promise<T>, options?: FlightOptions<T> & { keyFn?: (...args: Args) => string }): (...args: Args) => Promise<T>` (preserves `this`, passes original `args` to `fn`, auto-keys via `serializeKey({ __len: args.length, __args: args })` when `keyFn` omitted)
-- `forget(key: string): boolean` — removes `key` from map without aborting running waiters.
-- `abort(key: string): boolean` — removes `key` and aborts its `AbortController` (rejects waiters).
-- `FlightOptions<T>`: `{ timeoutMs?: number; clone?: boolean | ((val: T) => T); maxFlightWindowMs?: number; signal?: AbortSignal }` (`signal` cancels only that caller).
+- `getStats(): SingleFlightStats` — `{ totalCalls, executedFlights, coalescedCalls, errors }` snapshot.
+- `resetStats(): void` — zeroes counters without disturbing active flights.
+- `do<T>(key, fn: (signal: AbortSignal) => Promise<T>, options?: FlightOptions<T>): Promise<T>`
+- `doWithMeta<T>(key, fn, options?): Promise<FlightResult<T>>` (`{ value, shared, coalescedCount }`)
+- `wrap<Args, T>(fn, options?: FlightOptions<T> & { keyFn? })` (preserves `this`, forwards original `args`).
+- `forget(key): boolean` — evicts without aborting waiters.
+- `abort(key): boolean` — evicts and aborts `AbortSignal` (rejects waiters).
+- `FlightOptions<T>`: `{ timeoutMs?: number; clone?: boolean | ((val: T) => T); maxFlightWindowMs?: number; signal?: AbortSignal }`.
 
 ### 2. StampedeShield (`new StampedeShield<T>(cache?, singleFlightInstance?)`)
 
-- `getOrSet(key: string, loader: (signal: AbortSignal) => Promise<T>, options?: ShieldOptions<T>): Promise<T>`
-- `getOrSetWithMeta(key: string, loader: (signal: AbortSignal) => Promise<T>, options?: ShieldOptions<T>): Promise<ShieldResult<T>>` (`{ value, status: "fresh" | "stale" | "miss", revalidated, shared, coalescedCount, cacheError }`)
-- `softPurge(key: string, options?: Pick<ShieldOptions<T>, "onCacheError">): Promise<void>` — sets `envelope.expiry = 0` while preserving `staleExpiry` and remaining `pxMs` (deletes key if stale window already elapsed), and prevents in-flight pre-purge loads from overwriting fresh cache entries.
-- Each `StampedeShield` creates an isolated `SingleFlight` instance by default (pass `singleFlightInstance` explicitly only when sharing across callers).
+- `getOrSet(key, loader: (signal) => Promise<T>, options?: ShieldOptions<T>): Promise<T>`
+- `getOrSetWithMeta(key, loader, options?): Promise<ShieldResult<T>>` (`{ value, status, revalidated, shared, coalescedCount, cacheError }`)
+- `softPurge(key, options?: Pick<ShieldOptions<T>, "onCacheError">): Promise<void>` — zeroes `expiry`, preserves `staleExpiry` & remaining `pxMs`, bumps purge epoch so pre-purge loads cannot overwrite fresh writes.
+- `getStats(): ShieldStats` — `{ freshHits, staleHits, misses, backgroundRefreshes, backgroundErrors, cacheErrors, hitRatio }` snapshot.
+- `resetStats(): void` — zeroes counters without clearing cache or in-flight work.
 - `ShieldOptions<T>` extends `FlightOptions<T>`:
-  - `ttlMs?: number | ((value: T) => number)` (default `60_000`; dynamic returning `0` skips caching; `< 0` throws `RangeError`)
+  - `ttlMs?: number | ((value: T) => number)` (default `60_000`)
   - `staleTtlMs?: number` (default `0`)
+  - `softTimeoutMs?: number` (stale-fallback race budget; serves fresh if loader succeeds in time, else serves stale while refresh continues)
   - `beta?: number` (default `1`, XFetch early expiry; `0` disables)
-  - `shouldCache?: (value: T) => boolean` (if `false`, returns value without caching)
-  - `waitUntil?: (promise: Promise<unknown>) => void` (keeps SWR background refresh alive on Vercel / Cloudflare Workers / Next.js)
-  - `onCacheError?: (error: unknown, operation: "get" | "set" | "delete", key: string) => void | Promise<void>` (enables fail-open Redis fallback)
-  - `onBackgroundError?: (error: unknown, key: string) => void | Promise<void>`
-- `createRedisAdapter(client, { prefix?, mode?, serialize?, deserialize? })`: zero-dep structural adapter for `node-redis`, `ioredis`, and Upstash Redis (`pxMs` handled automatically).
-- `CacheAdapter<T>`: `{ get(key), set(key, envelope, pxMs), delete(key) }`. Use `pxMs` (`ttlMs + staleTtlMs`), not `envelope.expiry`, as the store TTL.
-- `MemoryCacheAdapter<T>`: bounded LRU (`maxEntries = 1000`), lazy expiry on `.get()` and `.size`.
+  - `shouldCache?: (value: T) => boolean`
+  - `waitUntil?: (promise: Promise<unknown>) => void`
+  - `onCacheError?: (error, op: "get" | "set" | "delete", key) => void | Promise<void>`
+  - `onBackgroundError?: (error, key) => void | Promise<void>`
+- `MemoryCacheAdapter<T>(maxEntries | { maxEntries?, maxBytes?, sizeOf? })`: LRU cache with entry count (`1_000`) and optional byte budget (`maxBytes` / `sizeOf`), exposing `size`, `byteSize`, and `maxBytes`.
+- `TieredCacheAdapter<T>({ l1, l2, l1TtlCapMs?, onL2Error? })`: L1 + L2 composable adapter with non-extending L2->L1 backfill and L2 outage fallback.
+- `createRedisAdapter(client, { prefix?, mode?, serialize?, deserialize? })`: zero-dep adapter for `node-redis`, `ioredis`, and Upstash Redis using `pxMs` (`ttlMs + staleTtlMs`).
 
 ### 3. BatchFlight (`new BatchFlight<K, V>(batchFn, options?)`)
 
-- `batchFn: (keys: readonly K[], signal: AbortSignal) => Promise<ReadonlyArray<V | Error> | ReadonlyMap<K, V | Error>>`
-- `load(key: K): Promise<V>`
-- `loadMany(keys: readonly K[]): Promise<Array<V | Error>>` (empty `[]` short-circuits to `[]` without timer or `batchFn` call)
-- `pendingCount: number` (getter for queued unique keys across waiting batches and the current window, excluding active work)
-- `flush(): void` (ends the current window and dispatches immediately or queues FIFO if `active >= maxConcurrentBatches`, without awaiting `batchFn`)
-- `clear(reason?: unknown): number` (cancels timer, rejects queued/waiting entries, returns cleared count without aborting an already-running `batchFn`)
-- `BatchOptions<K>`: `{ maxBatchSize?: number; maxConcurrentBatches?: number; maxWindowMs?: number; keySerializer?: (key: K) => string; timeoutMs?: number }` (defaults `50`, unbounded, `10`, `serializeKey`).
-- Invariant: `Array` returns must match `keys.length` (else whole batch rejects). `Map` keys are matched via `keySerializer`. Missing `Map` keys reject only that item (`load()` rejects; `loadMany()` yields `Error`).
+- `load(key): Promise<V>`, `loadMany(keys): Promise<Array<V | Error>>`
+- `pendingCount: number`, `flush(): void`, `clear(reason?): number`
+- `BatchOptions<K>`: `{ maxBatchSize?: number; maxConcurrentBatches?: number; maxWindowMs?: number; keySerializer?; timeoutMs? }`.
+- Invariant: `Array` returns must match `keys.length`; `Map` keys match via `keySerializer`.
 
-### 4. serializeKey (`serializeKey(input: unknown): string`)
+### 4. `flight-shield/http`
 
-Deterministic, type-tagged serialization handling `BigInt`, circular refs (`WeakMap` -> `ref:N`), `Date` (including Invalid Date), `RegExp`, `NaN`, `-0`, `Infinity`, `-Infinity`, `null`, `undefined`, `Symbol`, sorted `Set` and `Map`, sparse arrays (`hole`), and unreadable getters (`unreadable`).
+- `withWebShield(shield, handler, options?)` — Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve; caches JSON-serializable `CachedResponseSnapshot` (UTF-8 / base64), null-body safe (`204`/`304`/`HEAD`), auto-wires `request.signal` and `ExecutionContext.waitUntil`, sets `X-Cache: FRESH | STALE | MISS`.
+- `withHonoShield(shield, options?)` — Hono middleware with safe `c.executionCtx` detection.
+- `withExpressShield(shield, handler, options?)` — Express/Connect wrapper with `res.on("close")` disconnect abort.
+- `withFastifyShield(shield, handler, options?)` — Fastify wrapper with raw disconnect abort.
+- `createHttpShield(shield, defaults?)` — shared defaults factory returning `{ shield, web, hono, express, fastify }`.
+- `defaultHttpKey(request)` — `${METHOD}:${origin}${pathname}?sortedParams`.
+- Safe defaults: bypasses non-`GET`/`HEAD`, skips non-2xx and `Cache-Control: private` / `no-store`, strips `set-cookie`/`set-cookie2`, opt-in `debugHeaders`.
 
-## Canonical Snippets
+### 5. serializeKey (`serializeKey(input: unknown): string`)
 
-```ts
-import {
-  singleFlight,
-  StampedeShield,
-  MemoryCacheAdapter,
-  createRedisAdapter,
-  BatchFlight,
-  serializeKey,
-} from "flight-shield";
-
-// 1. SingleFlight
-const user = await singleFlight.do(
-  `user:${id}`,
-  (signal) => db.getUser(id, signal),
-  { timeoutMs: 2_000, clone: true },
-);
-
-// 2. StampedeShield with dynamic TTL, shouldCache, waitUntil, and softPurge
-const shield = new StampedeShield<Product | null>(new MemoryCacheAdapter(10_000));
-const product = await shield.getOrSet(
-  `product:${id}`,
-  (signal) => db.getProduct(id, signal),
-  {
-    ttlMs: (val) => (val === null ? 5_000 : 30_000),
-    staleTtlMs: 120_000,
-    shouldCache: (val) => val !== null,
-    waitUntil: ctx.waitUntil.bind(ctx),
-    onBackgroundError: (err, key) => console.error(key, err),
-  },
-);
-await shield.softPurge(`product:${id}`);
-
-// 3. BatchFlight
-const users = new BatchFlight<number, User>(
-  (ids, signal) => db.getUsers(ids, signal),
-  { maxBatchSize: 50, maxWindowMs: 10 },
-);
-const many = await users.loadMany([1, 2, 3]);
-```
+Deterministic, type-tagged serialization handling `BigInt`, circular refs (`ref:N`), `Date`, `RegExp`, `NaN`, `-0`, `Infinity`, `-Infinity`, `null`, `undefined`, `Symbol`, sorted `Set` and `Map`, sparse arrays (`hole`), and unreadable getters (`unreadable`).
 
 ## Non-goals & Guardrails
 
 - Do NOT coalesce write mutations (`INSERT`, `UPDATE`, `DELETE`).
 - Do NOT use `cache.delete()` after updates when `staleTtlMs > 0`; call `shield.softPurge(key)`.
-- Process-local coordination only; pair `StampedeShield` with a shared Redis `CacheAdapter` across instances.
 - Always pass `pxMs` (not `envelope.expiry`) to external TTL commands (`PX`).
+- Do NOT cache `set-cookie` or `private` / `no-store` responses.
 
 ## Links
 

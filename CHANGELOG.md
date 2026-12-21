@@ -5,6 +5,37 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [3.5.0] — Unreleased
+
+> **Note:** Prepared on `main` ahead of npm publishing. Do not tag/release until ready.
+
+### Added
+
+- **Universal zero-dep HTTP wrapper `flight-shield/http` ([#25](https://github.com/mayankcodes-dev/flight-shield/issues/25), closes [#9](https://github.com/mayankcodes-dev/flight-shield/issues/9)):**
+  - Added tree-shakeable `./http` subpath export with `typesVersions` parity (`publint` + `@arethetypeswrong/cli` green across `node10`, `node16` ESM/CJS, and `bundler`).
+  - Exported `withWebShield` (Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve), `withHonoShield`, `withExpressShield`, `withFastifyShield`, `createHttpShield`, and `defaultHttpKey`.
+  - Caches JSON-serializable response snapshots (UTF-8 / chunked base64, null-body safe for `204`/`304`/`HEAD`) compatible with `MemoryCacheAdapter`, `createRedisAdapter`, and `TieredCacheAdapter`, preventing `Body already read` errors under concurrent coalescing.
+  - Bypasses non-`GET`/`HEAD` requests, skips non-2xx and `Cache-Control: no-store` / `private` responses by default, strips `set-cookie`/`set-cookie2`, emits `X-Cache: FRESH | STALE | MISS` (plus opt-in `debugHeaders`), auto-wires `request.signal` / disconnect abort and `ExecutionContext.waitUntil`, and fails open via `onCacheError`.
+- **`MemoryCacheAdapter` byte-budget LRU eviction ([#15](https://github.com/mayankcodes-dev/flight-shield/issues/15)):**
+  - Added optional `maxBytes` and `sizeOf` options (`MemoryCacheAdapterOptions<T>`), `readonly maxBytes`, and `get byteSize()`.
+  - Uses a zero-allocation UTF-8 / JSON size estimator by default, purges expired entries before evicting live LRU entries, and safely skips single entries exceeding `maxBytes` (removing any stale previous entry for that key).
+- **`TieredCacheAdapter<T>` ([#22](https://github.com/mayankcodes-dev/flight-shield/issues/22)):**
+  - Composable L1 + L2 `CacheAdapter<T>` with `l1TtlCapMs` capping, non-extending L2->L1 backfill (`staleExpiry - Date.now()`), dual-tier `set`/`delete`/`softPurge`, and optional `onL2Error` fail-open fallback.
+- **`softTimeoutMs` stale-fallback race ([#23](https://github.com/mayankcodes-dev/flight-shield/issues/23)):**
+  - Added `softTimeoutMs` to `ShieldOptions<T>` so stale reads wait up to a soft latency budget for a coalesced refresh before falling back immediately to stale data (including when the refresh fails within the budget), while preserving `waitUntil`, `onBackgroundError`, and caller `signal` isolation.
+- **Built-in observability counters ([#21](https://github.com/mayankcodes-dev/flight-shield/issues/21)):**
+  - Added `getStats()` and `resetStats()` on `SingleFlight` (`SingleFlightStats`) and `StampedeShield` (`ShieldStats`).
+- **Batch concurrency cap ([#16](https://github.com/mayankcodes-dev/flight-shield/issues/16), [#20](https://github.com/mayankcodes-dev/flight-shield/pull/20), thanks [@Tejaa11](https://github.com/Tejaa11)):**
+  - Added `maxConcurrentBatches` FIFO semaphore on `BatchFlight`.
+
+### Universal Runtime CI, Benchmarks & Examples
+
+- **Multi-runtime verification (part of [#8](https://github.com/mayankcodes-dev/flight-shield/issues/8)):** Added `scripts/check-universal.mjs` (zero Node-only builtin imports in `dist/*.js`/`dist/*.cjs`), `scripts/runtime-smoke.mjs` (pure Web-API + numeric-timer edge mode smoke suite runnable on Node, Bun, and Deno), and `test/integration/universal-runtime.test.ts`. *(Bun/Deno workflow jobs for `.github/workflows/ci.yml` await a token with `workflow` scope.)*
+- **Capped-pool contention benchmark ([#17](https://github.com/mayankcodes-dev/flight-shield/issues/17)):** Added `benchmarks/pool-contention.bench.mjs` (`npm run bench:pool`) comparing unguarded pool calls, `SingleFlight`, `StampedeShield` SWR + `softPurge`, and `TieredCacheAdapter` (L1 + Redis L2) under a 200-caller burst against a 10-connection pool.
+- **Examples:** Added `examples/05-http-server-redis.mjs` and `examples/06-tiered-cache-and-stats.mjs`.
+
+---
+
 ## [3.4.5] — 2026-12-18
 
 ### Added
