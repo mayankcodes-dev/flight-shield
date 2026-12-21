@@ -370,4 +370,58 @@ describe('flight-shield/http unit tests', () => {
     await pending;
     expect(next).not.toHaveBeenCalled();
   });
+
+  it('regression #29: skips caching Vary: Authorization/Cookie/* responses, guards Hono unchanged c.res, and handles malformed URLs', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let calls = 0;
+    const varyHandler = withWebShield(
+      shield,
+      async (req) => {
+        calls += 1;
+        const p = new URL(req.url).pathname;
+        const vary = p === '/auth' ? 'Authorization' : p === '/cookie' ? 'Accept-Encoding, Cookie' : '*';
+        return Response.json({ calls }, { headers: { vary } });
+      },
+      { ttlMs: 5_000, beta: 0, key: (req) => new URL(req.url).pathname },
+    );
+
+    for (const p of ['/auth', '/auth', '/cookie', '/cookie', '/star', '/star']) {
+      const res = await varyHandler(new Request(`https://example.com${p}`));
+      expect(res.headers.get('x-cache')).toBe('MISS');
+    }
+    expect(calls).toBe(6);
+
+    // Hono untouched placeholder c.res must NOT be cached
+    const honoShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const honoMw = withHonoShield(honoShield, { key: 'hono-untouched', ttlMs: 5_000, beta: 0 });
+    const ctx1: HonoContextLike = {
+      req: { raw: new Request('https://hono.dev/empty') },
+      res: new Response('placeholder', { status: 200 }),
+    };
+    await honoMw(ctx1, async () => { /* intentionally leaves c.res unchanged */ });
+    expect(ctx1.res.headers.get('x-cache')).toBe('MISS');
+
+    const ctx2: HonoContextLike = {
+      req: { raw: new Request('https://hono.dev/empty') },
+      res: new Response('fresh-placeholder', { status: 200 }),
+    };
+    await honoMw(ctx2, async () => {
+      ctx2.res = Response.json({ fresh: true });
+    });
+    expect(ctx2.res.headers.get('x-cache')).toBe('MISS');
+    expect(await ctx2.res.json()).toEqual({ fresh: true });
+
+    // Malformed URL falls back cleanly in Express wrapper instead of throwing TypeError
+    const jsonShield = new StampedeShield<{ ok: boolean }>(new MemoryCacheAdapter());
+    const next = vi.fn();
+    const exp = withExpressShield(jsonShield, async () => ({ ok: true }));
+    let sent = '';
+    await exp(
+      { method: 'GET', originalUrl: 'http://[invalid' },
+      { setHeader() {}, end(chunk) { sent = chunk ?? ''; } },
+      next,
+    );
+    expect(next).not.toHaveBeenCalled();
+    expect(JSON.parse(sent)).toEqual({ ok: true });
+  });
 });

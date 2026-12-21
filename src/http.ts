@@ -152,7 +152,12 @@ function normalizeMethods(methods?: readonly string[]): Set<string> {
 }
 
 function canonicalizeUrl(rawUrl: string): string {
-  const url = new URL(rawUrl, 'http://localhost');
+  let url: URL;
+  try {
+    url = new URL(rawUrl, 'http://localhost');
+  } catch {
+    return rawUrl;
+  }
   const sorted = Array.from(url.searchParams.entries()).sort((a, b) =>
     a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]),
   );
@@ -176,14 +181,30 @@ function defaultShouldCacheResponse(response: Response): boolean {
     return false;
   }
   const cacheControl = response.headers.get('cache-control');
-  if (cacheControl === null) {
-    return true;
+  if (cacheControl !== null) {
+    const directives = cacheControl
+      .toLowerCase()
+      .split(',')
+      .map((part) => part.trim().split('=')[0]?.trim());
+    if (directives.includes('no-store') || directives.includes('private')) {
+      return false;
+    }
   }
-  const directives = cacheControl
-    .toLowerCase()
-    .split(',')
-    .map((part) => part.trim().split('=')[0]?.trim());
-  return !directives.includes('no-store') && !directives.includes('private');
+  const vary = response.headers.get('vary');
+  if (vary !== null) {
+    const varyTokens = vary
+      .toLowerCase()
+      .split(',')
+      .map((part) => part.trim());
+    if (
+      varyTokens.includes('*') ||
+      varyTokens.includes('authorization') ||
+      varyTokens.includes('cookie')
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isTextContentType(contentType: string): boolean {
@@ -513,16 +534,26 @@ export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
       // Hono throws when accessing executionCtx outside Cloudflare Workers.
     }
 
+    let returnedResponse: Response | undefined;
     const result = await shield.getOrSetWithMeta(
       key,
       async () => {
+        const priorRes = c.res;
         await next();
-        return captureResponseSnapshot(c.res, method, options);
+        const producedRes = c.res;
+        const snapshot = await captureResponseSnapshot(producedRes, method, options);
+        // Never cache untouched placeholder responses or a stale response written
+        // back onto `c.res` when this middleware already returned early.
+        if (producedRes === priorRes || producedRes === returnedResponse) {
+          uncacheableSnapshots.add(snapshot);
+        }
+        return snapshot;
       },
       resolveWebShieldOptions(request, options, extraArgs),
     );
 
-    c.res = buildResponseFromSnapshot(result, method, headerName, debugHeaders);
+    returnedResponse = buildResponseFromSnapshot(result, method, headerName, debugHeaders);
+    c.res = returnedResponse;
   };
 }
 

@@ -127,4 +127,27 @@ describe('serializeKey', () => {
     const dag = { left: shared, right: shared };
     expect(serializeKey(dag)).toContain('ref:');
   });
+
+  it('regression #32: distinguishes URL, URLSearchParams (order-independent), and ArrayBuffer instances', () => {
+    expect(serializeKey(new URL('https://a.com/x'))).not.toBe(
+      serializeKey(new URL('https://b.com/x')),
+    );
+    expect(serializeKey(new URL('https://a.com/x'))).toBe(
+      serializeKey(new URL('https://a.com/x')),
+    );
+
+    expect(serializeKey(new URLSearchParams('b=2&a=1'))).toBe(
+      serializeKey(new URLSearchParams('a=1&b=2')),
+    );
+    expect(serializeKey(new URLSearchParams('a=1'))).not.toBe(
+      serializeKey(new URLSearchParams('a=2')),
+    );
+
+    expect(serializeKey(new Uint8Array([1, 2]).buffer)).not.toBe(
+      serializeKey(new Uint8Array([3, 4]).buffer),
+    );
+    expect(serializeKey(new Uint8Array([1, 2]).buffer)).toBe(
+      serializeKey(new Uint8Array([1, 2]).buffer),
+    );
+  });
 });

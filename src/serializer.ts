@@ -99,6 +99,24 @@ function serializeObject(
     return `regexp:${quote(value.source)}/${quote(value.flags)}`;
   }
 
+  if (value instanceof URL) {
+    return `url:${quote(value.href)}`;
+  }
+
+  if (value instanceof URLSearchParams) {
+    const sorted = Array.from(value.entries()).sort((left, right) =>
+      left[0] === right[0]
+        ? compareSerialized(left[1], right[1])
+        : compareSerialized(left[0], right[0]),
+    );
+    return `urlsearchparams:${quote(new URLSearchParams(sorted).toString())}`;
+  }
+
+  if (value instanceof ArrayBuffer) {
+    const bytes = new Uint8Array(value);
+    return `arraybuffer:[${Array.from(bytes).join(',')}]`;
+  }
+
   if (value instanceof Map) {
     const entries = Array.from(value.entries())
       .map(([key, entryValue]) => ({

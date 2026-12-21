@@ -219,7 +219,8 @@ interface NormalizedShieldOptions<T> {
 }
 
 interface InflightLoadState {
-  epoch: number;
+  purgeEpoch: number;
+  writeSeq: number;
   activeCount: number;
 }
 
@@ -259,7 +260,7 @@ function utf8ByteLength(text: string): number {
   return bytes;
 }
 
-function estimateValueBytes(value: unknown): number {
+function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet()): number {
   if (value === null || value === undefined) {
     return 0;
   }
@@ -282,6 +283,28 @@ function estimateValueBytes(value: unknown): number {
       }
       if (ArrayBuffer.isView(value)) {
         return value.byteLength;
+      }
+      if (value instanceof Map) {
+        if (seen.has(value)) {
+          return 0;
+        }
+        seen.add(value);
+        let total = 0;
+        for (const [k, v] of value.entries()) {
+          total += estimateValueBytes(k, seen) + estimateValueBytes(v, seen);
+        }
+        return total;
+      }
+      if (value instanceof Set) {
+        if (seen.has(value)) {
+          return 0;
+        }
+        seen.add(value);
+        let total = 0;
+        for (const item of value.values()) {
+          total += estimateValueBytes(item, seen);
+        }
+        return total;
       }
       try {
         const serialized = JSON.stringify(value);
@@ -368,15 +391,20 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     validateNonNegativeDuration('pxMs', pxMs);
 
     const existing = this.entries.get(key);
+    if (pxMs === 0) {
+      if (existing !== undefined) {
+        this.deleteEntry(key, existing);
+      }
+      return;
+    }
+
+    // Measure before mutating cache so a throwing sizeOf preserves any existing entry.
+    const bytes = this.measureBytes(envelope.value, key);
+
     if (existing !== undefined) {
       this.deleteEntry(key, existing);
     }
 
-    if (pxMs === 0) {
-      return;
-    }
-
-    const bytes = this.measureBytes(envelope.value, key);
     if (bytes > this.maxBytes) {
       return;
     }
@@ -677,19 +705,31 @@ export class StampedeShield<T> {
     };
   }
 
+  private acquireKeyState(key: string): InflightLoadState {
+    let state = this.inflightLoadStates.get(key);
+    if (state === undefined) {
+      state = { purgeEpoch: 0, writeSeq: 0, activeCount: 0 };
+      this.inflightLoadStates.set(key, state);
+    }
+    state.activeCount += 1;
+    return state;
+  }
+
+  private releaseKeyState(key: string, state: InflightLoadState): void {
+    state.activeCount -= 1;
+    if (state.activeCount === 0 && this.inflightLoadStates.get(key) === state) {
+      this.inflightLoadStates.delete(key);
+    }
+  }
+
   private async loadAndStore(
     key: string,
     loader: ShieldLoader<T>,
     options: NormalizedShieldOptions<T>,
     signal: AbortSignal,
   ): Promise<LoadOutcome<T>> {
-    let loadState = this.inflightLoadStates.get(key);
-    if (loadState === undefined) {
-      loadState = { epoch: 0, activeCount: 0 };
-      this.inflightLoadStates.set(key, loadState);
-    }
-    loadState.activeCount += 1;
-    const capturedEpoch = loadState.epoch;
+    const loadState = this.acquireKeyState(key);
+    const capturedEpoch = loadState.purgeEpoch;
 
     try {
       const startedAt = performance.now();
@@ -699,7 +739,7 @@ export class StampedeShield<T> {
 
       // If softPurge ran while this load was in flight, avoid writing stale pre-purge
       // data back into the cache as fresh.
-      if (loadState.epoch !== capturedEpoch) {
+      if (loadState.purgeEpoch !== capturedEpoch) {
         return { value, cacheWriteError: false };
       }
 
@@ -725,9 +765,11 @@ export class StampedeShield<T> {
         staleExpiry: expiry + options.staleTtlMs,
       };
 
-      if (loadState.epoch !== capturedEpoch) {
+      if (loadState.purgeEpoch !== capturedEpoch) {
         return { value, cacheWriteError: false };
       }
+
+      loadState.writeSeq += 1;
 
       try {
         await this.cache.set(key, envelope, resolvedTtlMs + options.staleTtlMs);
@@ -740,10 +782,7 @@ export class StampedeShield<T> {
         return { value, cacheWriteError: true };
       }
     } finally {
-      loadState.activeCount -= 1;
-      if (loadState.activeCount === 0 && this.inflightLoadStates.get(key) === loadState) {
-        this.inflightLoadStates.delete(key);
-      }
+      this.releaseKeyState(key, loadState);
     }
   }
 
@@ -771,60 +810,68 @@ export class StampedeShield<T> {
     key: string,
     options?: Pick<ShieldOptions<T>, 'onCacheError'>,
   ): Promise<void> {
-    // Invalidate any in-flight load before awaiting cache.get so pre-mutation
-    // results cannot overwrite the cache as fresh, and allow subsequent reads
-    // to start a new post-mutation flight immediately.
-    const loadState = this.inflightLoadStates.get(key);
-    if (loadState !== undefined) {
-      loadState.epoch += 1;
-    }
+    // Invalidate any in-flight load AND capture writeSeq before awaiting cache.get
+    // so neither pre-mutation loads nor this softPurge can overwrite a newer fresh write.
+    const keyState = this.acquireKeyState(key);
+    keyState.purgeEpoch += 1;
+    keyState.writeSeq += 1;
+    const capturedWriteSeq = keyState.writeSeq;
     this.backgroundRefreshes.delete(key);
     this.backgroundOutcomes.delete(key);
     this.singleFlight.forget(key);
 
-    const onCacheError = options?.onCacheError;
-    let envelope: ShieldEnvelope<T> | null | undefined;
     try {
-      envelope = await this.cache.get(key);
-    } catch (error) {
-      if (onCacheError === undefined) {
-        throw error;
-      }
-      await this.reportCacheError(error, 'get', key, onCacheError);
-      return;
-    }
-
-    if (envelope === null || envelope === undefined) {
-      return;
-    }
-
-    const purged: ShieldEnvelope<T> = {
-      value: envelope.value,
-      deltaMs: envelope.deltaMs,
-      expiry: 0,
-      staleExpiry: envelope.staleExpiry,
-    };
-
-    const remainingPxMs = Math.max(0, envelope.staleExpiry - Date.now());
-    if (remainingPxMs === 0) {
+      const onCacheError = options?.onCacheError;
+      let envelope: ShieldEnvelope<T> | null | undefined;
       try {
-        await this.cache.delete(key);
+        envelope = await this.cache.get(key);
       } catch (error) {
         if (onCacheError === undefined) {
           throw error;
         }
-        await this.reportCacheError(error, 'delete', key, onCacheError);
+        await this.reportCacheError(error, 'get', key, onCacheError);
+        return;
       }
-      return;
-    }
 
-    try {
-      await this.cache.set(key, purged, remainingPxMs);
-    } catch (error) {
-      if (onCacheError === undefined) {
-        throw error;
+      if (envelope === null || envelope === undefined) {
+        return;
       }
-      await this.reportCacheError(error, 'set', key, onCacheError);
+
+      // Skip write-back if a newer load wrote fresh data or another softPurge ran while awaiting get().
+      if (keyState.writeSeq !== capturedWriteSeq) {
+        return;
+      }
+
+      const purged: ShieldEnvelope<T> = {
+        value: envelope.value,
+        deltaMs: envelope.deltaMs,
+        expiry: 0,
+        staleExpiry: envelope.staleExpiry,
+      };
+
+      const remainingPxMs = Math.max(0, envelope.staleExpiry - Date.now());
+      if (remainingPxMs === 0) {
+        try {
+          await this.cache.delete(key);
+        } catch (error) {
+          if (onCacheError === undefined) {
+            throw error;
+          }
+          await this.reportCacheError(error, 'delete', key, onCacheError);
+        }
+        return;
+      }
+
+      try {
+        await this.cache.set(key, purged, remainingPxMs);
+      } catch (error) {
+        if (onCacheError === undefined) {
+          throw error;
+        }
+        await this.reportCacheError(error, 'set', key, onCacheError);
+      }
+    } finally {
+      this.releaseKeyState(key, keyState);
     }
   }
 

@@ -193,6 +193,50 @@ describe('MemoryCacheAdapter', () => {
     expect(cache.size).toBe(samples.length);
     expect(cache.byteSize).toBeGreaterThan(20);
   });
+
+  it('regression #31: preserves existing entry when sizeOf throws and accurately counts Map/Set bytes', () => {
+    const mkEnv = <T,>(value: T) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + 5_000,
+      staleExpiry: Date.now() + 10_000,
+    });
+
+    let shouldThrow = false;
+    const cache = new MemoryCacheAdapter<string>({
+      maxBytes: 100,
+      sizeOf: (v) => {
+        if (shouldThrow) throw new Error('sizeOf exploded');
+        return v.length;
+      },
+    });
+    cache.set('keep', mkEnv('safe-value'), 5_000);
+    shouldThrow = true;
+    expect(() => cache.set('keep', mkEnv('bad'), 5_000)).toThrow('sizeOf exploded');
+    expect(cache.get('keep')?.value).toBe('safe-value');
+    expect(cache.byteSize).toBe(10);
+
+    // Map / Set must NOT collapse to 2 bytes ('{}')
+    const colCache = new MemoryCacheAdapter<unknown>({ maxBytes: 50 });
+    const bigMap = new Map<string, string>([['k', 'x'.repeat(100)]]);
+    const bigSet = new Set<string>(['y'.repeat(100)]);
+    colCache.set('m', mkEnv(bigMap), 5_000);
+    colCache.set('s', mkEnv(bigSet), 5_000);
+    expect(colCache.get('m')).toBeUndefined();
+    expect(colCache.get('s')).toBeUndefined();
+    expect(colCache.byteSize).toBe(0);
+
+    const smallMap = new Map<string, unknown>([['a', '12345']]);
+    const cyclicMap = new Map<string, unknown>();
+    cyclicMap.set('self', cyclicMap);
+    const cyclicSet = new Set<unknown>();
+    cyclicSet.add(cyclicSet);
+    colCache.set('ok-map', mkEnv(smallMap), 5_000);
+    colCache.set('cy-map', mkEnv(cyclicMap), 5_000);
+    colCache.set('cy-set', mkEnv(cyclicSet), 5_000);
+    expect(colCache.get('ok-map')).toBeDefined();
+    expect(colCache.byteSize).toBeGreaterThanOrEqual(12);
+  });
 });
 
 describe('StampedeShield', () => {
@@ -941,5 +985,56 @@ describe('StampedeShield', () => {
     releaseAbortTest('v5-completed');
     await flushAsyncWork();
     expect(cache.get('st')?.value).toBe('v5-completed');
+  });
+
+  it('regression #30: softPurge awaiting cache.get() never overwrites a newer fresh write', async () => {
+    const backing = new MemoryCacheAdapter<string>();
+    let releaseStaleGet!: () => void;
+    const staleGetGate = new Promise<void>((r) => { releaseStaleGet = r; });
+    let delayFirstGet = true;
+
+    const adapter = {
+      async get(key: string) {
+        const snapshot = backing.get(key);
+        if (delayFirstGet) {
+          delayFirstGet = false;
+          await staleGetGate;
+        }
+        return snapshot;
+      },
+      set(key: string, env: { value: string; deltaMs: number; expiry: number; staleExpiry: number }, pxMs: number) {
+        backing.set(key, env, pxMs);
+      },
+      delete(key: string) {
+        backing.delete(key);
+      },
+    };
+    const shield = new StampedeShield(adapter);
+
+    // Seed old v1
+    backing.set('race', {
+      value: 'v1-old',
+      deltaMs: 1,
+      expiry: Date.now() + 5_000,
+      staleExpiry: Date.now() + 10_000,
+    }, 10_000);
+
+    // 1. Start softPurge with NO active load in flight; it reads old v1 and pauses
+    const purgePromise = shield.softPurge('race');
+    await flushAsyncWork();
+
+    // 2. While softPurge is paused, simulate eviction + a newer fresh write of v2
+    backing.delete('race');
+    await shield.getOrSet('race', async () => 'v2-fresh', {
+      ttlMs: 5_000,
+      staleTtlMs: 10_000,
+    });
+    expect(backing.get('race')?.value).toBe('v2-fresh');
+
+    // 3. Resume softPurge holding old v1 -> must NOT overwrite fresh v2!
+    releaseStaleGet();
+    await purgePromise;
+    expect(backing.get('race')?.value).toBe('v2-fresh');
+    expect(backing.get('race')?.expiry).toBeGreaterThan(Date.now());
   });
 });
