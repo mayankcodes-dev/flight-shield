@@ -1,0 +1,22 @@
+{
+  "name": "flight-shield-real-world-benchmarks",
+  "private": true,
+  "type": "module",
+  "description": "Isolated real-world benchmark suite for flight-shield (Postgres + Redis + HTTP chaos + OOM survival + head-to-head + N+1 batching). Does not affect root package dependencies.",
+  "scripts": {
+    "bench:oom": "node 02-oom-survival.bench.mjs",
+    "bench:pg-redis": "node 01-postgres-redis-chaos.bench.mjs",
+    "bench:compare": "node 03-head-to-head.bench.mjs",
+    "bench:nplus1": "node 04-postgres-nplus1.bench.mjs",
+    "chart": "node generate-chart.mjs",
+    "bench:all": "node 02-oom-survival.bench.mjs && node 01-postgres-redis-chaos.bench.mjs && node 03-head-to-head.bench.mjs && node 04-postgres-nplus1.bench.mjs && node generate-chart.mjs"
+  },
+  "dependencies": {
+    "async-cache-dedupe": "^3.4.0",
+    "autocannon": "^9.0.0",
+    "bentocache": "^1.6.1",
+    "embedded-postgres": "18.7.0-beta.19",
+    "ioredis": "^5.11.1",
+    "pg": "^8.23.1"
+  }
+}

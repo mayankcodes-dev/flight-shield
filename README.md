@@ -666,6 +666,39 @@ Machine-readable specifications ship inside the published package at [`AGENTS.md
 <details>
 <summary>Benchmarks, tests, and package verification</summary>
 
+![flight-shield real PostgreSQL 18.7 + Redis 7.0 spike and chaos benchmark](./benchmarks/real-world/results/stampede-chaos-chart.svg)
+
+Full reproducible suite, Docker Compose / `k6` setup, and raw JSON outputs live under [`benchmarks/real-world/`](./benchmarks/real-world/README.md).
+
+### 1. Real PostgreSQL 18.7 + Redis 7.0 + HTTP spike & chaos (`npm run bench` in `benchmarks/real-world`)
+
+- **Phase A (120-caller cold/hot spike, `pg.Pool max=10`, `pg_sleep(20ms)`):** Unguarded Postgres had **120 DB queries, 75 failures (62.5%), p99 `311.96 ms`** → `SingleFlight`: **1 DB query, 0 failures, p99 `57.38 ms`** → `TieredCacheAdapter`: **0 DB queries, 0 failures, p99 `30.18 ms`**.
+- **Phase B (4 invalidations / 3.2s, 40 VUs):** `redis.del()`: **160 DB queries, `3,830.3 req/s`, p99 `49.48 ms`** vs `shield.softPurge()`: **4 DB queries (40× fewer), `5,995.3 req/s` (+56.5%), p99 `17.88 ms` (2.77× lower)**.
+- **Phase C (live Redis TCP killed mid-traffic, 1.0s–2.6s, 25 VUs):** Naive Redis: **11,916 / 23,669 HTTP 5xx (50.34%)** vs `flight-shield`: **0 / 26,825 errors (0%)**.
+
+### 2. Memory OOM survival (`--max-old-space-size=128`, 1,000 × 250 KiB unique payloads)
+
+| Cache | Exit Code | Outcome | Retained | Peak Heap |
+| --- | ---: | --- | --- | ---: |
+| Unbounded `Map` | 134 | CRASH (OOM) | crashed | exceeded 128 MiB |
+| `MemoryCacheAdapter({ maxBytes: 16 MiB })` | 0 | SURVIVED | 65 entries (15.87 MiB) | 82.52 MiB |
+
+### 3. Fair head-to-head on identical infra (Node.js `v26.13.1`, Redis 7.0 TCP)
+
+| Scenario | `flight-shield` v3.5.0 (0 deps) | `async-cache-dedupe` v3.4.0 (2 deps) | `bentocache` v1.6.1 (6 deps) |
+| --- | ---: | ---: | ---: |
+| Memory hot reads (20k ops) | 1,079,284 ops/s | 1,276,406 ops/s | 579,176 ops/s |
+| Tiered L1 + Redis L2 (20k ops) | 1,117,980 ops/s | — | 669,174 ops/s |
+| Single-tier Redis L2 (500 ops, TCP) | 4,352 ops/s | 4,711 ops/s | 4,440 ops/s |
+| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 30.44 ms wall | 1 DB call · 30.21 ms wall | 1 DB call · 86.03 ms wall |
+
+### 4. Real PostgreSQL 18.7 N+1 fan-out (500 lookups, 250 unique IDs, `pg.Pool max=10`)
+
+| Strategy | SQL Queries | p50 | p99 | Wall |
+| --- | ---: | ---: | ---: | ---: |
+| Unbatched `SELECT` (N+1) | 500 | 59.88 ms | 85.22 ms | 108.66 ms |
+| `BatchFlight` (`maxBatchSize: 50, maxConcurrent: 4`) | 10 | 4.35 ms | 4.95 ms | 7.17 ms |
+
 ### Capped-pool contention benchmark (`npm run bench:pool`)
 
 Measured with `node benchmarks/pool-contention.bench.mjs` on Node.js v26.13.1 (x64-win32), 200 concurrent callers competing for a bounded DB pool (`maxConnections: 10`, `query: 25ms`, `acquireTimeout: 150ms`, simulated Redis L2 RTT `2ms`):

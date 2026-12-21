@@ -1,0 +1,32 @@
+{
+  "benchmark": "postgres-nplus1",
+  "nodeVersion": "v26.13.1",
+  "database": "PostgreSQL 18.7 (embedded-postgres, TCP 127.0.0.1:15432)",
+  "lookups": 500,
+  "uniqueIds": 250,
+  "results": [
+    {
+      "strategy": "Unbatched SELECT (N+1)",
+      "sqlQueries": 500,
+      "pgTableScansDelta": 0,
+      "pgCommitsDelta": 9,
+      "p50Ms": 59.88,
+      "p95Ms": 83.88,
+      "p99Ms": 85.22,
+      "wallMs": 108.66
+    },
+    {
+      "strategy": "BatchFlight (maxBatchSize: 50, maxConcurrent: 4)",
+      "sqlQueries": 10,
+      "rowsFetched": 500,
+      "pgTableScansDelta": 0,
+      "pgCommitsDelta": 10,
+      "p50Ms": 4.35,
+      "p95Ms": 4.91,
+      "p99Ms": 4.95,
+      "wallMs": 7.17
+    }
+  ],
+  "queryReductionFactor": 50,
+  "speedupFactor": 15.16
+}

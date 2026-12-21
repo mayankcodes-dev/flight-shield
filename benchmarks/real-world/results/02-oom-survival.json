@@ -1,0 +1,37 @@
+{
+  "benchmark": "oom-survival",
+  "nodeVersion": "v26.13.1",
+  "platform": "win32-x64",
+  "heapLimitMB": 128,
+  "itemCount": 1000,
+  "payloadBytes": 256000,
+  "totalIngestedMB": 244.140625,
+  "budgetMB": 16,
+  "results": [
+    {
+      "label": "Unbounded Map",
+      "exitCode": 134,
+      "signal": null,
+      "crashedWithOom": true,
+      "errorHeadline": "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory",
+      "elapsedMs": 393,
+      "metrics": null
+    },
+    {
+      "label": "MemoryCacheAdapter (maxBytes: 16 MiB)",
+      "exitCode": 0,
+      "signal": null,
+      "crashedWithOom": false,
+      "errorHeadline": null,
+      "elapsedMs": 1184.6,
+      "metrics": {
+        "itemsProcessed": 1000,
+        "retainedEntries": 65,
+        "retainedBytesMB": 15.87,
+        "budgetMB": 16,
+        "peakHeapMB": 82.52,
+        "peakRssMB": 133.79
+      }
+    }
+  ]
+}
