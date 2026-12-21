@@ -544,6 +544,64 @@ app.get("/products/:id", http.express((req, signal) => db.getProduct(req.params.
 fastify.get("/products/:id", http.fastify((req, signal) => db.getProduct(req.params.id, signal)));
 ```
 
+### NestJS (Express) with an injectable Redis-backed shield
+
+Register a singleton provider in the module that owns your public read endpoint. This example assumes `ProductsDataModule` exports `ProductsService` and a connected `PRODUCT_REDIS` (`node-redis` v5), whose lifecycle your app manages. `findPublic` returns the same public DTO for every caller, or `null` for a missing product.
+
+```ts
+import {
+  Controller, Get, Inject, Logger, Module, NotFoundException, Param, Res,
+} from "@nestjs/common";
+import type { Response } from "express";
+import type { RedisClientType } from "redis";
+import { StampedeShield, createRedisAdapter } from "flight-shield";
+import { PRODUCT_REDIS, ProductsDataModule, ProductsService } from "./products-data";
+import type { PublicProduct } from "./products-data";
+
+export const PRODUCT_SHIELD = Symbol("PRODUCT_SHIELD");
+export const productKey = (id: string) => `product:${id}`;
+const cacheLogger = new Logger("ProductCache");
+export const onCacheError = (_error: unknown, op: "get" | "set" | "delete") => {
+  cacheLogger.warn(`Product cache ${op} failed`);
+};
+
+@Controller("products")
+class ProductsController {
+  constructor(
+    @Inject(ProductsService) private readonly products: ProductsService,
+    @Inject(PRODUCT_SHIELD) private readonly shield: StampedeShield<PublicProduct | null>,
+  ) {}
+
+  @Get(":id")
+  async read(@Param("id") id: string, @Res({ passthrough: true }) res: Response) {
+    const { value, status } = await this.shield.getOrSetWithMeta(
+      productKey(id),
+      (signal) => this.products.findPublic(id, signal),
+      { ttlMs: 30_000, staleTtlMs: 120_000, shouldCache: (value) => value !== null, onCacheError },
+    );
+    if (value === null) throw new NotFoundException();
+    res.setHeader("X-Cache", status.toUpperCase()); // FRESH | STALE | MISS
+    return value;
+  }
+}
+
+@Module({
+  imports: [ProductsDataModule],
+  controllers: [ProductsController],
+  providers: [{
+    provide: PRODUCT_SHIELD,
+    inject: [PRODUCT_REDIS],
+    useFactory: (redis: RedisClientType) => new StampedeShield<PublicProduct | null>(
+      createRedisAdapter(redis, { prefix: "catalog:v1:" }),
+    ),
+  }],
+  exports: [PRODUCT_SHIELD],
+})
+export class ProductsModule {}
+```
+
+In the authorized write path, inject the same `PRODUCT_SHIELD` and run `await shield.softPurge(productKey(id), { onCacheError })` **after** the database commit. `softPurge` allows the next read to return `STALE` while it refreshes; do not use it when a write must be immediately visible. `onCacheError` lets reads fall back to the data source and logs invalidation failures without undoing a committed write. Redis shares cache entries across instances, but in-flight coalescing is per process. Keep this recipe to public DTOs; responses that vary by tenant, user, or permission must not use this shared key.
+
 ### GraphQL / Request-scoped `BatchFlight` (eliminating N+1 without cross-user leakage)
 
 Create request-dependent `BatchFlight` instances per HTTP request in GraphQL/API context so auth headers or tenant scopes never mix:
