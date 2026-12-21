@@ -98,9 +98,12 @@
     "test:integration": "vitest run --project integration",
     "test:coverage": "vitest run --coverage",
     "bench": "npm run build && node benchmarks/coalesce.bench.mjs",
+    "bench:pool": "npm run build && node benchmarks/pool-contention.bench.mjs",
     "check:exports": "npx publint --pack false",
     "check:types": "node scripts/check-exports.mjs",
-    "prepublishOnly": "npm run typecheck && npm run build && npm run test && npm run check:exports"
+    "check:universal": "node scripts/check-universal.mjs",
+    "smoke": "node scripts/runtime-smoke.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm run test && npm run check:exports && npm run check:universal"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
