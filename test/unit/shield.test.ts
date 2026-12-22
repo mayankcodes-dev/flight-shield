@@ -62,6 +62,29 @@ describe('MemoryCacheAdapter', () => {
     expect(cache.size).toBe(0);
   });
 
+
+  it.each([{ maxEntries: 2 }, { maxEntries: 2, maxBytes: 1_000 }])('reclaims expired entries before evicting a live LRU entry at maxEntries (%j)', (options) => {
+    const cache = new MemoryCacheAdapter<string>(options);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const envelope = (value: string, ttl: number) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + ttl,
+      staleExpiry: Date.now() + ttl,
+    });
+
+    cache.set('live', envelope('keep', 60_000), 60_000);
+    cache.set('expired', envelope('dead', 1), 1);
+    clock.mockReturnValue(1_002);
+    cache.set('fresh', envelope('new', 60_000), 60_000);
+
+    expect(cache.get('live')?.value).toBe('keep');
+    expect(cache.get('expired')).toBeUndefined();
+    expect(cache.get('fresh')?.value).toBe('new');
+    expect(cache.size).toBe(2);
+    expect(cache.byteSize).toBe(16);
+  });
+
   it('evicts expired entries on .get() and .size access', async () => {
     const cache = new MemoryCacheAdapter<string>(10);
     const mkEnv = (v: string) => ({

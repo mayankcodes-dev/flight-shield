@@ -409,7 +409,10 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
       return;
     }
 
-    if (this.maxBytes !== Number.POSITIVE_INFINITY && this.currentBytes + bytes > this.maxBytes) {
+    if (
+      this.entries.size >= this.maxEntries ||
+      (this.maxBytes !== Number.POSITIVE_INFINITY && this.currentBytes + bytes > this.maxBytes)
+    ) {
       this.removeExpired();
     }
 
