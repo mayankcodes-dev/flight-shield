@@ -134,4 +134,31 @@ describe('TieredCacheAdapter', () => {
     expect(onL2Error).toHaveBeenCalledTimes(3);
     expect(onL2Error.mock.calls.map((c) => c[1])).toEqual(['get', 'set', 'delete']);
   });
+
+  it('handles async L1 adapters (hit and miss) and converts synchronous L1 throws to rejected Promises', async () => {
+    const env = makeEnvelope('async-l1', 5_000, 5_000);
+    const l2 = new MemoryCacheAdapter<string>();
+    l2.set('only-l2', env, 5_000);
+
+    const asyncL1: CacheAdapter<string> = {
+      async get(key) {
+        return key === 'in-l1' ? env : undefined;
+      },
+      async set() {},
+      async delete() {},
+    };
+    const tiered = new TieredCacheAdapter({ l1: asyncL1, l2 });
+    expect(await tiered.get('in-l1')).toEqual(env);
+    expect(await tiered.get('only-l2')).toEqual(env);
+
+    const throwingL1: CacheAdapter<string> = {
+      get() {
+        throw new Error('sync l1 boom');
+      },
+      set() {},
+      delete() {},
+    };
+    const brokenTiered = new TieredCacheAdapter({ l1: throwingL1, l2 });
+    await expect(brokenTiered.get('k')).rejects.toThrow('sync l1 boom');
+  });
 });

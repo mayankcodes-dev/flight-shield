@@ -237,7 +237,26 @@ function getCallerAbortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
 }
 
+function isThenable<T>(value: unknown): value is PromiseLike<T> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as PromiseLike<T>).then === 'function'
+  );
+}
+
+type BufferByteLengthFn = (input: string, encoding: 'utf8') => number;
+const globalBuffer = (globalThis as { Buffer?: { byteLength?: BufferByteLengthFn } }).Buffer;
+// Runtime-safe native UTF-8 byte counter (no node:* imports; falls back cleanly on Workers/browsers).
+const fastUtf8ByteLength: BufferByteLengthFn | undefined =
+  typeof globalBuffer?.byteLength === 'function'
+    ? globalBuffer.byteLength.bind(globalBuffer)
+    : undefined;
+
 function utf8ByteLength(text: string): number {
+  if (text.length >= 64 && fastUtf8ByteLength !== undefined) {
+    return fastUtf8ByteLength(text, 'utf8');
+  }
   let bytes = 0;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -260,7 +279,7 @@ function utf8ByteLength(text: string): number {
   return bytes;
 }
 
-function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet()): number {
+function estimateValueBytes(value: unknown, seen?: WeakSet<object>): number {
   if (value === null || value === undefined) {
     return 0;
   }
@@ -284,34 +303,52 @@ function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet(
       if (ArrayBuffer.isView(value)) {
         return value.byteLength;
       }
-      if (value instanceof Map) {
-        if (seen.has(value)) {
-          return 0;
+      if (value instanceof Date) {
+        return 24;
+      }
+      if (value instanceof RegExp) {
+        return utf8ByteLength(value.source) + value.flags.length + 2;
+      }
+      const visited = seen ?? new WeakSet<object>();
+      if (visited.has(value)) {
+        return 0;
+      }
+      visited.add(value);
+      if (Array.isArray(value)) {
+        let total = 2;
+        for (let i = 0; i < value.length; i += 1) {
+          total += estimateValueBytes(value[i], visited);
         }
-        seen.add(value);
+        return total;
+      }
+      if (value instanceof Map) {
         let total = 0;
         for (const [k, v] of value.entries()) {
-          total += estimateValueBytes(k, seen) + estimateValueBytes(v, seen);
+          total += estimateValueBytes(k, visited) + estimateValueBytes(v, visited);
         }
         return total;
       }
       if (value instanceof Set) {
-        if (seen.has(value)) {
-          return 0;
-        }
-        seen.add(value);
         let total = 0;
         for (const item of value.values()) {
-          total += estimateValueBytes(item, seen);
+          total += estimateValueBytes(item, visited);
         }
         return total;
       }
-      try {
-        const serialized = JSON.stringify(value);
-        return serialized === undefined ? 0 : utf8ByteLength(serialized);
-      } catch {
-        return utf8ByteLength(String(value));
+      // Walk enumerable own properties directly instead of allocating a JSON.stringify copy.
+      const keys = Object.keys(value);
+      let total = 2;
+      const record = value as Record<string, unknown>;
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i]!;
+        total += utf8ByteLength(key) + 3;
+        try {
+          total += estimateValueBytes(record[key], visited);
+        } catch {
+          total += 10;
+        }
       }
+      return total;
     }
     default:
       return 0;
@@ -523,33 +560,145 @@ export class StampedeShield<T> {
    * one coalesced background refresh when XFetch fires or the entry is stale,
    * or coalesces a cold/expired foreground load through `SingleFlight`.
    */
-  async getOrSet(
+  getOrSet(
     key: string,
     loader: ShieldLoader<T>,
     options: ShieldOptions<T> = {},
   ): Promise<T> {
-    const result = await this.getOrSetWithMeta(key, loader, options);
-    return result.value;
+    try {
+      this.validateOptions(options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return Promise.reject(getCallerAbortReason(signal));
+    }
+
+    // Zero-allocation synchronous fresh-hit fast path for MemoryCacheAdapter / Tiered L1 hits.
+    let raw: MaybePromise<ShieldEnvelope<T> | null | undefined>;
+    try {
+      raw = this.cache.get(key);
+    } catch (error) {
+      if (options.onCacheError === undefined) {
+        return Promise.reject(error);
+      }
+      return this.resolveAfterSyncCacheError(key, loader, options, error).then((r) => r.value);
+    }
+
+    if (!isThenable(raw)) {
+      if (raw !== null && raw !== undefined) {
+        const now = Date.now();
+        if (now < raw.expiry) {
+          const beta = options.beta ?? DEFAULT_BETA;
+          if (beta > 0 && this.shouldTriggerXFetch(now, raw.deltaMs, beta, raw.expiry)) {
+            this.ensureBackgroundRefresh(key, loader, this.normalizeOptions(options));
+          }
+          this.freshHits += 1;
+          const clone = options.clone;
+          return Promise.resolve(
+            clone === undefined || clone === false ? raw.value : cloneValue(raw.value, clone),
+          );
+        }
+      }
+      return this.resolveWithEnvelope(key, loader, this.normalizeOptions(options), raw, false)
+        .then((r) => r.value);
+    }
+
+    return this.resolveAfterAsyncGet(key, loader, this.normalizeOptions(options), raw)
+      .then((r) => r.value);
   }
 
   /**
    * Executes `getOrSet` and returns cache telemetry (`status`, `revalidated`,
    * `shared`, `coalescedCount`, `cacheError`) alongside the resolved value.
    */
-  async getOrSetWithMeta(
+  getOrSetWithMeta(
     key: string,
     loader: ShieldLoader<T>,
     options: ShieldOptions<T> = {},
   ): Promise<ShieldResult<T>> {
+    try {
+      this.validateOptions(options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return Promise.reject(getCallerAbortReason(signal));
+    }
+
+    let raw: MaybePromise<ShieldEnvelope<T> | null | undefined>;
+    try {
+      raw = this.cache.get(key);
+    } catch (error) {
+      if (options.onCacheError === undefined) {
+        return Promise.reject(error);
+      }
+      return this.resolveAfterSyncCacheError(key, loader, options, error);
+    }
+
+    if (!isThenable(raw)) {
+      if (raw !== null && raw !== undefined) {
+        const now = Date.now();
+        if (now < raw.expiry) {
+          const beta = options.beta ?? DEFAULT_BETA;
+          const revalidated =
+            beta > 0 && this.shouldTriggerXFetch(now, raw.deltaMs, beta, raw.expiry)
+              ? this.ensureBackgroundRefresh(key, loader, this.normalizeOptions(options)).initiated
+              : false;
+          this.freshHits += 1;
+          const clone = options.clone;
+          return Promise.resolve({
+            value: clone === undefined || clone === false ? raw.value : cloneValue(raw.value, clone),
+            status: 'fresh',
+            revalidated,
+            shared: false,
+            coalescedCount: 0,
+            cacheError: false,
+          });
+        }
+      }
+      return this.resolveWithEnvelope(key, loader, this.normalizeOptions(options), raw, false);
+    }
+
+    return this.resolveAfterAsyncGet(key, loader, this.normalizeOptions(options), raw);
+  }
+
+  private shouldTriggerXFetch(now: number, deltaMs: number, beta: number, expiry: number): boolean {
+    // Clamp Math.random() away from 0 so Math.log() never returns -Infinity,
+    // and clamp deltaMs >= 1 so 0 * -Infinity never evaluates to NaN.
+    const safeRandom = Math.max(Number.EPSILON, Math.random());
+    const safeDelta = Math.max(1, deltaMs);
+    return now - safeDelta * beta * Math.log(safeRandom) >= expiry;
+  }
+
+  private async resolveAfterSyncCacheError(
+    key: string,
+    loader: ShieldLoader<T>,
+    options: ShieldOptions<T>,
+    error: unknown,
+  ): Promise<ShieldResult<T>> {
     const normalized = this.normalizeOptions(options);
+    await this.reportCacheError(error, 'get', key, normalized.onCacheError!);
     if (normalized.signal?.aborted) {
       throw getCallerAbortReason(normalized.signal);
     }
+    return this.resolveWithEnvelope(key, loader, normalized, undefined, true);
+  }
 
+  private async resolveAfterAsyncGet(
+    key: string,
+    loader: ShieldLoader<T>,
+    normalized: NormalizedShieldOptions<T>,
+    pendingGet: PromiseLike<ShieldEnvelope<T> | null | undefined>,
+  ): Promise<ShieldResult<T>> {
     let envelope: ShieldEnvelope<T> | null | undefined;
     let cacheReadError = false;
     try {
-      envelope = await this.cache.get(key);
+      envelope = await pendingGet;
     } catch (error) {
       if (normalized.onCacheError === undefined) {
         throw error;
@@ -562,16 +711,23 @@ export class StampedeShield<T> {
       throw getCallerAbortReason(normalized.signal);
     }
 
+    return this.resolveWithEnvelope(key, loader, normalized, envelope, cacheReadError);
+  }
+
+  private async resolveWithEnvelope(
+    key: string,
+    loader: ShieldLoader<T>,
+    normalized: NormalizedShieldOptions<T>,
+    envelope: ShieldEnvelope<T> | null | undefined,
+    cacheReadError: boolean,
+  ): Promise<ShieldResult<T>> {
     const now = Date.now();
 
     if (envelope !== null && envelope !== undefined) {
       if (now < envelope.expiry) {
-        // Clamp Math.random() away from 0 so Math.log() never returns -Infinity,
-        // and clamp deltaMs >= 1 so 0 * -Infinity never evaluates to NaN.
-        const safeRandom = Math.max(Number.EPSILON, Math.random());
-        const safeDelta  = Math.max(1, envelope.deltaMs);
         const shouldRefresh =
-          now - safeDelta * normalized.beta * Math.log(safeRandom) >= envelope.expiry;
+          normalized.beta > 0 &&
+          this.shouldTriggerXFetch(now, envelope.deltaMs, normalized.beta, envelope.expiry);
 
         const { initiated: revalidated } = shouldRefresh
           ? this.ensureBackgroundRefresh(key, loader, normalized)
@@ -644,7 +800,7 @@ export class StampedeShield<T> {
     };
   }
 
-  private normalizeOptions(options: ShieldOptions<T>): NormalizedShieldOptions<T> {
+  private validateOptions(options: ShieldOptions<T>): void {
     const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     const staleTtlMs = options.staleTtlMs ?? DEFAULT_STALE_TTL_MS;
     const beta = options.beta ?? DEFAULT_BETA;
@@ -668,11 +824,13 @@ export class StampedeShield<T> {
     if (typeof ttlMs === 'number' && !Number.isFinite(ttlMs + staleTtlMs)) {
       throw new RangeError('ttlMs + staleTtlMs must be finite');
     }
+  }
 
+  private normalizeOptions(options: ShieldOptions<T>): NormalizedShieldOptions<T> {
     return {
-      ttlMs,
-      staleTtlMs,
-      beta,
+      ttlMs: options.ttlMs ?? DEFAULT_TTL_MS,
+      staleTtlMs: options.staleTtlMs ?? DEFAULT_STALE_TTL_MS,
+      beta: options.beta ?? DEFAULT_BETA,
       softTimeoutMs: options.softTimeoutMs,
       timeoutMs: options.timeoutMs,
       maxFlightWindowMs: options.maxFlightWindowMs,

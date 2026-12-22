@@ -743,19 +743,19 @@ Full reproducible suite, Docker Compose / `k6` setup, and raw JSON outputs live 
 
 ### 2. Memory OOM survival (`--max-old-space-size=128`, 1,000 × 250 KiB unique payloads)
 
-| Cache | Exit Code | Outcome | Retained | Peak Heap |
-| --- | ---: | --- | --- | ---: |
-| Unbounded `Map` | 134 | CRASH (OOM) | crashed | exceeded 128 MiB |
-| `MemoryCacheAdapter({ maxBytes: 16 MiB })` | 0 | SURVIVED | 65 entries (15.87 MiB) | 82.52 MiB |
+| Cache | Exit Code | Outcome | Retained | Peak Heap | Time |
+| --- | ---: | --- | --- | ---: | ---: |
+| Unbounded `Map` | 134 | CRASH (OOM) | crashed | exceeded 128 MiB | 354 ms |
+| `MemoryCacheAdapter({ maxBytes: 16 MiB })` | 0 | SURVIVED | 65 entries (15.87 MiB) | 84.67 MiB | 454.2 ms |
 
 ### 3. Fair head-to-head on identical infra (Node.js `v26.13.1`, Redis 7.0 TCP)
 
 | Scenario | `flight-shield` v3.5.0 (0 deps) | `async-cache-dedupe` v3.4.0 (2 deps) | `bentocache` v1.6.1 (6 deps) |
 | --- | ---: | ---: | ---: |
-| Memory hot reads (20k ops) | 1,079,284 ops/s | 1,276,406 ops/s | 579,176 ops/s |
-| Tiered L1 + Redis L2 (20k ops) | 1,117,980 ops/s | — | 669,174 ops/s |
-| Single-tier Redis L2 (500 ops, TCP) | 4,352 ops/s | 4,711 ops/s | 4,440 ops/s |
-| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 30.44 ms wall | 1 DB call · 30.21 ms wall | 1 DB call · 86.03 ms wall |
+| Memory hot reads (20k ops) | 819,817 ops/s | 722,016 ops/s | 460,515 ops/s |
+| Tiered L1 + Redis L2 (20k ops) | 1,898,326 ops/s | — | 411,573 ops/s |
+| Single-tier Redis L2 (500 ops, TCP) | 4,585 ops/s | 4,632 ops/s | 4,784 ops/s |
+| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 42.73 ms wall | 1 DB call · 36.35 ms wall | 1 DB call · 72.59 ms wall |
 
 ### 4. Real PostgreSQL 18.7 N+1 fan-out (500 lookups, 250 unique IDs, `pg.Pool max=10`)
 

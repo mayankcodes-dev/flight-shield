@@ -14,7 +14,7 @@
       "signal": null,
       "crashedWithOom": true,
       "errorHeadline": "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory",
-      "elapsedMs": 393,
+      "elapsedMs": 354,
       "metrics": null
     },
     {
@@ -23,14 +23,14 @@
       "signal": null,
       "crashedWithOom": false,
       "errorHeadline": null,
-      "elapsedMs": 1184.6,
+      "elapsedMs": 454.2,
       "metrics": {
         "itemsProcessed": 1000,
         "retainedEntries": 65,
         "retainedBytesMB": 15.87,
         "budgetMB": 16,
-        "peakHeapMB": 82.52,
-        "peakRssMB": 133.79
+        "peakHeapMB": 84.67,
+        "peakRssMB": 127.8
       }
     }
   ]
