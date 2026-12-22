@@ -106,6 +106,16 @@ export class BatchFlight<K, V> {
   private readonly inFlight = new Map<string, PendingKey<K, V>>();
   private flushTimer?: ReturnType<typeof setTimeout> | undefined;
 
+  /**
+   * Creates a new `BatchFlight` instance that coalesces `.load()` calls.
+   *
+   * @param batchFn - Loader receiving deduplicated keys and an `AbortSignal`,
+   *   returning an aligned array or a `Map<K, V | Error>`.
+   * @param options - Optional batch size, window, concurrency, timeout, and AIMD settings.
+   * @throws {RangeError} If `maxBatchSize` or `maxConcurrentBatches` is not a
+   *   positive safe integer, `maxWindowMs`/`timeoutMs` is negative or non-finite,
+   *   or `targetLatencyMs` is not finite and positive.
+   */
   constructor(batchFn: BatchLoader<K, V>, options: BatchOptions<K> = {}) {
     this.batchFn = batchFn;
     this.maxBatchSize = options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE;
@@ -139,12 +149,22 @@ export class BatchFlight<K, V> {
     return this.currentMaxBatchSize;
   }
 
-  /** Queued entries across all waiting batches and the current window, excluding active work. */
+  /**
+   * Queued entries across all waiting batches and the current window, excluding active work.
+   *
+   * @returns Total number of pending key entries awaiting dispatch.
+   */
   get pendingCount(): number {
     return this.waiting.reduce((count, batch) => count + batch.length, this.pending.size);
   }
 
-  /** Queues `key` for the next batch flush and resolves with its individual value. */
+  /**
+   * Queues `key` for the next batch flush and resolves with its individual value.
+   *
+   * @param key - Key to load through `batchFn`.
+   * @returns Promise resolving to the value for `key`, or rejecting if the
+   *   key serializer throws, the batch fails/times out, or `batchFn` returns an `Error` for `key`.
+   */
   load(key: K): Promise<V> {
     try {
       const entry = this.enqueue(key);
@@ -159,7 +179,16 @@ export class BatchFlight<K, V> {
     }
   }
 
-  /** Queues multiple keys, short-circuiting `[]`, and preserves per-item `Error` entries instead of failing the batch. */
+  /**
+   * Queues multiple keys, short-circuiting `[]`, and preserves per-item `Error`
+   * entries instead of failing the whole batch.
+   *
+   * @param keys - Keys to load in a single pass.
+   * @returns Promise resolving to an array aligned one-for-one with `keys`,
+   *   containing each resolved value or per-item `Error`.
+   * @throws Rejects without queueing any key if `keySerializer` throws, or if
+   *   the underlying batch fails or times out.
+   */
   async loadMany(keys: readonly K[]): Promise<Array<V | Error>> {
     if (keys.length === 0) {
       return [];
@@ -276,7 +305,10 @@ export class BatchFlight<K, V> {
     }, this.maxWindowMs);
   }
 
-  /** Triggers an immediate flush of currently pending keys (no-op if empty). */
+  /**
+   * Triggers an immediate flush of currently pending keys (no-op if empty).
+   * Respects `maxConcurrentBatches` by queueing excess batches in FIFO order.
+   */
   flush(): void {
     if (this.pending.size === 0) {
       return;
@@ -309,7 +341,10 @@ export class BatchFlight<K, V> {
 
   /**
    * Cancels any active flush timer and rejects all currently pending waiters
-   * with `reason`, returning the number of cleared entries.
+   * (both the open window and FIFO-queued batches) with `reason`.
+   *
+   * @param reason - Optional rejection reason (defaults to `new Error('BatchFlight cleared')`).
+   * @returns Number of cleared pending key entries.
    */
   clear(reason?: unknown): number {
     if (this.flushTimer !== undefined) {

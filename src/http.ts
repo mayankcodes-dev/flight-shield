@@ -510,6 +510,25 @@ function stripNodeOptions<T>(options: HttpShieldBaseOptions<T>): Omit<ShieldOpti
  * (Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve) with
  * `StampedeShield` coalescing, SWR/XFetch caching, `X-Cache` headers,
  * `request.signal` cancellation, and automatic `ExecutionContext.waitUntil` wiring.
+ *
+ * @remarks
+ * Requests with methods outside `options.methods` (default `GET`/`HEAD`) or
+ * containing a `Range` header bypass coalescing and caching.
+ *
+ * @param shield - `StampedeShield<CachedResponseSnapshot>` instance backing the route.
+ * @param handler - Web Standard route handler to wrap.
+ * @param options - Optional HTTP caching, keying, header, and SWR settings.
+ * @returns A wrapped handler returning responses annotated with `X-Cache`
+ *   (`FRESH`, `STALE`, or `MISS`).
+ *
+ * @example
+ * ```ts
+ * export const GET = withWebShield(
+ *   shield,
+ *   async (req) => Response.json({ url: req.url }),
+ *   { ttlMs: 30_000, staleTtlMs: 120_000 },
+ * );
+ * ```
  */
 export function withWebShield<Args extends unknown[]>(
   shield: StampedeShield<CachedResponseSnapshot>,
@@ -550,6 +569,22 @@ export function withWebShield<Args extends unknown[]>(
  * Returns a Hono-compatible middleware that wraps downstream route handlers
  * with `StampedeShield` caching, `X-Cache` headers, `c.req.raw.signal`, and
  * safe `c.executionCtx.waitUntil` detection (safe across Node, Bun, Deno, and Workers).
+ *
+ * @remarks
+ * Requests with non-allowed methods or a `Range` header pass straight through
+ * to `next()`. Accessing `c.executionCtx` is guarded so runtimes without
+ * Cloudflare `ExecutionContext` do not throw.
+ *
+ * @param shield - `StampedeShield<CachedResponseSnapshot>` instance backing the middleware.
+ * @param options - Optional HTTP caching, keying, header, and SWR settings.
+ * @returns Hono middleware compatible with `app.use(...)` or per-route registration.
+ *
+ * @example
+ * ```ts
+ * app.get('/api/items', withHonoShield(shield, { ttlMs: 30_000 }), async (c) => {
+ *   return c.json({ items: await loadItems() });
+ * });
+ * ```
  */
 export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
   shield: StampedeShield<CachedResponseSnapshot>,
@@ -619,6 +654,26 @@ export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
 /**
  * Wraps an Express/Connect JSON route handler with `StampedeShield` coalescing,
  * SWR caching, `X-Cache` headers, and automatic client-disconnect cancellation.
+ *
+ * @remarks
+ * Methods outside `options.methods` (default `GET`/`HEAD`) invoke `handler`
+ * directly without caching. Errors thrown while the response is still open
+ * are forwarded to `next(error)`.
+ *
+ * @param shield - `StampedeShield<T>` instance storing the JSON payload.
+ * @param handler - Express route loader receiving `(req, signal)` and returning payload `T`.
+ * @param options - Optional HTTP caching, keying, status code, and header settings.
+ * @returns Express `(req, res, next)` middleware handler.
+ *
+ * @example
+ * ```ts
+ * app.get(
+ *   '/users/:id',
+ *   withExpressShield(shield, (req, signal) => loadUser(req.params.id, signal), {
+ *     ttlMs: 30_000,
+ *   }),
+ * );
+ * ```
  */
 export function withExpressShield<
   T,
@@ -690,6 +745,25 @@ export function withExpressShield<
 /**
  * Wraps a Fastify route handler with `StampedeShield` coalescing, SWR caching,
  * `X-Cache` headers, and automatic client-disconnect cancellation.
+ *
+ * @remarks
+ * Methods outside `options.methods` (default `GET`/`HEAD`) bypass caching and
+ * invoke `handler` directly.
+ *
+ * @param shield - `StampedeShield<T>` instance storing the route payload.
+ * @param handler - Fastify route loader receiving `(req, signal)` and returning payload `T`.
+ * @param options - Optional HTTP caching, keying, and header settings.
+ * @returns Fastify `(req, reply) => Promise<T>` route handler.
+ *
+ * @example
+ * ```ts
+ * fastify.get(
+ *   '/users/:id',
+ *   withFastifyShield(shield, (req, signal) => loadUser(req.url, signal), {
+ *     ttlMs: 30_000,
+ *   }),
+ * );
+ * ```
  */
 export function withFastifyShield<
   T,
@@ -783,8 +857,20 @@ export interface DomainHttpShield<T> {
  * shared route defaults (`ttlMs`, `staleTtlMs`, `softTimeoutMs`, `onCacheError`,
  * `waitUntil`, `headerName`, `debugHeaders`, `methods`).
  *
+ * @remarks
  * `web` and `hono` are only offered when the shield stores
  * `CachedResponseSnapshot`; `express` and `fastify` work with any payload.
+ * Per-route options override the shared `defaults`.
+ *
+ * @param shield - Shared `StampedeShield` instance backing all wrapped routes.
+ * @param defaults - Default shield and HTTP options merged into each route wrapper.
+ * @returns Framework-specific wrapper helpers bound to `shield`.
+ *
+ * @example
+ * ```ts
+ * const http = createHttpShield(shield, { ttlMs: 30_000, staleTtlMs: 60_000 });
+ * export const GET = http.web(async () => Response.json({ ok: true }));
+ * ```
  */
 export function createHttpShield<T extends CachedResponseSnapshot>(
   shield: StampedeShield<T>,

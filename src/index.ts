@@ -30,4 +30,5 @@ export type {
   ShieldStats,
 } from './shield.js';
 
+/** Package identifier constant (`'flight-shield'`). */
 export const flightShield = 'flight-shield';

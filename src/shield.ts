@@ -453,7 +453,20 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
   private readonly s3SmallMaxEntries: number;
   private readonly s3SmallMaxBytes: number;
 
+  /**
+   * Creates an in-memory cache adapter bounded by `maxEntries` (default `1_000`).
+   *
+   * @param maxEntries - Maximum number of entries using the default `'lru'` policy.
+   * @throws {RangeError} If `maxEntries` is not a positive safe integer.
+   */
   constructor(maxEntries?: number);
+  /**
+   * Creates an in-memory cache adapter with custom capacity, sizing, and eviction policy.
+   *
+   * @param options - Capacity (`maxEntries`, `maxBytes`), custom `sizeOf`, and `evictionPolicy`.
+   * @throws {RangeError} If `maxEntries` or `maxBytes` is not a positive safe
+   *   integer, or if `evictionPolicy` is not `'lru'`, `'sieve'`, or `'s3-fifo'`.
+   */
   constructor(options?: MemoryCacheAdapterOptions<T>);
   constructor(maxEntriesOrOptions: number | MemoryCacheAdapterOptions<T> = 1_000) {
     const isNumber = typeof maxEntriesOrOptions === 'number';
@@ -495,17 +508,32 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
         : Math.max(1, Math.floor(this.maxBytes * 0.1));
   }
 
+  /**
+   * Number of non-expired entries currently stored in memory.
+   *
+   * @returns Live entry count after lazily pruning expired entries.
+   */
   get size(): number {
     this.removeExpired(Date.now());
     return this.entries.size;
   }
 
-  /** Total estimated bytes currently stored across non-expired entries. */
+  /**
+   * Total estimated bytes currently stored across non-expired entries.
+   *
+   * @returns Live byte usage after lazily pruning expired entries.
+   */
   get byteSize(): number {
     this.removeExpired(Date.now());
     return this.currentBytes;
   }
 
+  /**
+   * Looks up `key` in memory, deleting and returning `undefined` if expired.
+   *
+   * @param key - Cache key to look up.
+   * @returns The cached `ShieldEnvelope<T>`, or `undefined` when missing or expired.
+   */
   get(key: string): ShieldEnvelope<T> | undefined {
     const entry = this.entries.get(key);
     if (entry === undefined) {
@@ -538,6 +566,15 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     return entry.envelope;
   }
 
+  /**
+   * Stores `envelope` under `key` for `pxMs` milliseconds, evicting entries as
+   * needed to satisfy `maxEntries` and `maxBytes`.
+   *
+   * @param key - Cache key to write.
+   * @param envelope - Shield metadata and cached payload.
+   * @param pxMs - Hard storage lifetime in milliseconds (`0` removes any existing entry).
+   * @throws {RangeError} If `pxMs` is negative or non-finite.
+   */
   set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): void {
     validateNonNegativeDuration('pxMs', pxMs);
 
@@ -634,6 +671,11 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     }
   }
 
+  /**
+   * Removes `key` from memory if present (no-op if missing).
+   *
+   * @param key - Cache key to delete.
+   */
   delete(key: string): void {
     const existing = this.entries.get(key);
     if (existing !== undefined) {
@@ -641,6 +683,7 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     }
   }
 
+  /** Removes all cached entries and resets byte accounting and eviction metadata. */
   clear(): void {
     this.entries.clear();
     this.currentBytes = 0;
@@ -816,7 +859,12 @@ export class StampedeShield<T> {
     this.singleFlight = singleFlightInstance;
   }
 
-  /** Returns a plain snapshot of lifetime cache telemetry counters. */
+  /**
+   * Returns a plain snapshot of lifetime cache telemetry counters.
+   *
+   * @returns Copy of `ShieldStats` (`freshHits`, `staleHits`, `misses`,
+   *   `backgroundRefreshes`, `backgroundErrors`, `cacheErrors`, and `hitRatio`).
+   */
   getStats(): ShieldStats {
     const total = this.freshHits + this.staleHits + this.misses;
     return {
@@ -830,7 +878,10 @@ export class StampedeShield<T> {
     };
   }
 
-  /** Resets lifetime cache telemetry counters without disturbing cache state or in-flight work. */
+  /**
+   * Resets all lifetime cache telemetry counters to `0` without disturbing
+   * cached entries or in-flight work.
+   */
   resetStats(): void {
     this.freshHits = 0;
     this.staleHits = 0;
@@ -1262,6 +1313,10 @@ export class StampedeShield<T> {
    * await shield.softPurge(`product:${id}`);
    * // next read returns stale instantly, refreshes once in background
    * ```
+   *
+   * @param key - Cache key to mark stale while preserving its `staleExpiry` window.
+   * @param options - Optional `{ onCacheError }` hook to fail open on cache adapter errors.
+   * @throws Propagates adapter errors when `options?.onCacheError` is not provided.
    */
   async softPurge(
     key: string,

@@ -204,6 +204,23 @@ function isPlainObject(value: object): boolean {
 
 /**
  * Serializes a value into a deterministic, type-tagged cache key.
+ *
+ * @remarks
+ * Handles primitives (including `undefined`, `NaN`, `-0`, `±Infinity`, `bigint`,
+ * and `symbol`), plain objects with sorted keys, `Map`/`Set` with deterministic
+ * entry ordering, `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`,
+ * `Error`, typed arrays, `ArrayBuffer`, sparse arrays, and circular references.
+ * Unreadable getters are serialized as `unreadable` rather than throwing.
+ *
+ * @param input - Any JavaScript value to convert into a stable cache key string.
+ * @returns A deterministic, type-tagged string suitable for use as a cache or
+ *   coalescing key.
+ *
+ * @example
+ * ```ts
+ * serializeKey({ b: 2, a: 1 }) === serializeKey({ a: 1, b: 2 }); // true
+ * serializeKey(1) !== serializeKey('1'); // true
+ * ```
  */
 export function serializeKey(input: unknown): string {
   // Fast path: primitives never allocate cycle-tracking WeakMap state.

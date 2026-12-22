@@ -55,8 +55,14 @@ function isThenable<T>(value: unknown): value is PromiseLike<T> {
  * - `delete(key)`: deletes from both L1 and L2 so `softPurge()` and invalidations stay consistent.
  */
 export class TieredCacheAdapter<T> implements CacheAdapter<T> {
+  /** Fast, typically process-local L1 cache tier checked before `l2`. */
   readonly l1: CacheAdapter<T>;
+  /** Shared external L2 cache tier queried on L1 misses. */
   readonly l2: CacheAdapter<T>;
+  /**
+   * Upper bound (ms) for L1 writes and backfills (`Infinity` when uncapped).
+   * @default Infinity
+   */
   readonly l1TtlCapMs: number;
   private readonly onL2Error?: TieredCacheAdapterOptions<T>['onL2Error'];
   private readonly breakerThreshold: number;
@@ -69,6 +75,15 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
   /** Per-key mutation counter used to detect `set()`/`delete()` racing an in-flight L2 read. */
   private readonly mutationEpochs = new Map<string, number>();
 
+  /**
+   * Creates a two-tier cache adapter combining `l1` and `l2`.
+   *
+   * @param options - Tiered cache configuration including `l1`, `l2`, optional
+   *   `l1TtlCapMs`, `onL2Error`, and `circuitBreaker`.
+   * @throws {RangeError} If `l1TtlCapMs` or `circuitBreaker.cooldownMs` is
+   *   negative/non-finite, or if `circuitBreaker.failureThreshold` is not a
+   *   positive safe integer.
+   */
   constructor(options: TieredCacheAdapterOptions<T>) {
     validateNonNegativeDuration('l1TtlCapMs', options.l1TtlCapMs);
     const cb = options.circuitBreaker;
@@ -126,6 +141,13 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
     }
   }
 
+  /**
+   * Reads `key` from L1 (synchronously when L1 is synchronous) and falls back
+   * to L2 on a miss, backfilling L1 up to `min(staleExpiry - Date.now(), l1TtlCapMs)`.
+   *
+   * @param key - Cache key to look up.
+   * @returns The stored envelope (synchronously on a sync L1 hit), or `undefined` on a miss.
+   */
   get(key: string): ShieldEnvelope<T> | undefined | Promise<ShieldEnvelope<T> | undefined> {
     let l1Result: ShieldEnvelope<T> | null | undefined | Promise<ShieldEnvelope<T> | null | undefined>;
     try {
@@ -237,6 +259,14 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
     }
   }
 
+  /**
+   * Writes `envelope` into L1 (capped at `l1TtlCapMs`) and L2 (full `pxMs`).
+   *
+   * @param key - Cache key to write.
+   * @param envelope - Shield metadata and cached payload.
+   * @param pxMs - Hard storage lifetime in milliseconds (`0` delegates to `delete(key)`).
+   * @throws {RangeError} If `pxMs` is negative or non-finite.
+   */
   async set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): Promise<void> {
     validateNonNegativeDuration('pxMs', pxMs);
     this.markMutated(key);
@@ -265,6 +295,12 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
     }
   }
 
+  /**
+   * Deletes `key` from both L1 and L2, respecting the optional L2 circuit
+   * breaker and `onL2Error` fail-open hook.
+   *
+   * @param key - Cache key to remove from both tiers.
+   */
   async delete(key: string): Promise<void> {
     this.markMutated(key);
     await this.l1.delete(key);

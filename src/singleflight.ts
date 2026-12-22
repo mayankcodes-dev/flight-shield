@@ -167,6 +167,21 @@ export class SingleFlight {
   /**
    * Wraps an async function or method so concurrent calls with matching arguments
    * share a single execution, preserving the receiver `this` context.
+   *
+   * @param fn - Async function or method to deduplicate across concurrent calls.
+   * @param options - Optional flight settings (`timeoutMs`, `clone`,
+   *   `maxFlightWindowMs`, `signal`) plus an optional `keyFn` override.
+   * @returns A wrapped function with the same signature as `fn`. Rejections from
+   *   `keyFn` are returned as rejected promises (never thrown synchronously), and
+   *   invalid `timeoutMs`/`maxFlightWindowMs` reject with `RangeError`.
+   *
+   * @example
+   * ```ts
+   * const fetchUser = singleFlight.wrap(
+   *   async (id: string) => db.users.findById(id),
+   *   { keyFn: (id) => `user:${id}`, timeoutMs: 5_000 },
+   * );
+   * ```
    */
   wrap<Args extends unknown[], T>(
     fn: (...args: Args) => Promise<T>,
@@ -193,6 +208,10 @@ export class SingleFlight {
   /**
    * Evicts `key` from the in-flight map so subsequent callers start a fresh flight,
    * without aborting existing waiters (Go `singleflight.Group.Forget` semantics).
+   *
+   * @param key - Active flight key to detach.
+   * @returns `true` if an in-flight entry was evicted; `false` if no active
+   *   flight existed for `key`.
    */
   forget(key: string): boolean {
     const entry = this.inflight.get(key);
@@ -205,7 +224,12 @@ export class SingleFlight {
   }
 
   /**
-   * Evicts `key` and aborts its shared `AbortSignal`, rejecting all waiting callers.
+   * Evicts `key` and aborts its shared `AbortSignal`, rejecting all waiting callers
+   * with `new Error(\`Flight aborted: ${key}\`)`.
+   *
+   * @param key - Active flight key to cancel and evict.
+   * @returns `true` if an in-flight entry was aborted and removed; `false` if
+   *   no active flight existed for `key`.
    */
   abort(key: string): boolean {
     const entry = this.inflight.get(key);
