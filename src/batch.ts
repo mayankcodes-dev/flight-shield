@@ -20,6 +20,20 @@ export interface BatchOptions<K> {
   keySerializer?: (key: K) => string;
   /** Maximum duration in milliseconds before aborting `batchFn` via `AbortSignal`. */
   timeoutMs?: number;
+  /**
+   * When `true`, duplicate keys requested while an earlier batch carrying that
+   * key is still waiting or executing share the in-flight entry instead of
+   * issuing a redundant `batchFn` call (SingleFlight-style in-flight coalescing).
+   * @default false
+   */
+  coalesceInFlight?: boolean;
+  /**
+   * Optional target latency SLO in milliseconds enabling Clipper-style AIMD
+   * adaptive batch sizing (Crankshaw et al., USENIX NSDI 2017):
+   * increases the effective batch cap by `+1` when a full batch finishes within
+   * `targetLatencyMs`, and halves it on latency overshoot (clamped to `[1, maxBatchSize]`).
+   */
+  targetLatencyMs?: number;
 }
 
 type BatchValue<V> = V | Error;
@@ -85,7 +99,11 @@ export class BatchFlight<K, V> {
   private readonly maxWindowMs: number;
   private readonly timeoutMs?: number;
   private readonly keySerializer: (key: K) => string;
+  private readonly coalesceInFlight: boolean;
+  private readonly targetLatencyMs?: number;
+  private currentMaxBatchSize: number;
   private readonly pending = new Map<string, PendingKey<K, V>>();
+  private readonly inFlight = new Map<string, PendingKey<K, V>>();
   private flushTimer?: ReturnType<typeof setTimeout>;
 
   constructor(batchFn: BatchLoader<K, V>, options: BatchOptions<K> = {}) {
@@ -94,6 +112,8 @@ export class BatchFlight<K, V> {
     this.maxWindowMs = options.maxWindowMs ?? DEFAULT_MAX_WINDOW_MS;
     this.timeoutMs = options.timeoutMs;
     this.keySerializer = options.keySerializer ?? ((key) => serializeKey(key));
+    this.coalesceInFlight = options.coalesceInFlight ?? false;
+    this.targetLatencyMs = options.targetLatencyMs;
 
     validateBatchSize('maxBatchSize', this.maxBatchSize);
     if (options.maxConcurrentBatches !== undefined) {
@@ -102,6 +122,21 @@ export class BatchFlight<K, V> {
     this.maxConcurrentBatches = options.maxConcurrentBatches ?? Infinity;
     validateNonNegativeDuration('maxWindowMs', this.maxWindowMs);
     validateNonNegativeDuration('timeoutMs', this.timeoutMs);
+    if (
+      this.targetLatencyMs !== undefined &&
+      (!Number.isFinite(this.targetLatencyMs) || this.targetLatencyMs <= 0)
+    ) {
+      throw new RangeError('targetLatencyMs must be a finite, positive number');
+    }
+    this.currentMaxBatchSize =
+      this.targetLatencyMs === undefined
+        ? this.maxBatchSize
+        : Math.max(1, Math.ceil(this.maxBatchSize / 4));
+  }
+
+  /** Effective batch size ceiling (`maxBatchSize`, or AIMD-adapted value when `targetLatencyMs` is set). */
+  get effectiveMaxBatchSize(): number {
+    return this.currentMaxBatchSize;
   }
 
   /** Queued entries across all waiting batches and the current window, excluding active work. */
@@ -151,13 +186,15 @@ export class BatchFlight<K, V> {
 
   private enqueue(key: K, precomputedSerializedKey?: string): PendingKey<K, V> {
     const serializedKey = precomputedSerializedKey ?? this.keySerializer(key);
-    const existing = this.pending.get(serializedKey);
+    const existing =
+      this.pending.get(serializedKey) ??
+      (this.coalesceInFlight ? this.inFlight.get(serializedKey) : undefined);
     if (existing !== undefined) {
       return existing;
     }
 
     const entry = this.createEntry(key, serializedKey);
-    if (this.pending.size >= this.maxBatchSize) {
+    if (this.pending.size >= this.currentMaxBatchSize) {
       this.flush();
     } else {
       this.scheduleFlush();
@@ -183,10 +220,13 @@ export class BatchFlight<K, V> {
 
     for (let index = 0; index < keys.length; index += 1) {
       const serializedKey = serializedKeys[index]!;
-      let entry = this.pending.get(serializedKey) ?? seen.get(serializedKey);
+      let entry =
+        this.pending.get(serializedKey) ??
+        (this.coalesceInFlight ? this.inFlight.get(serializedKey) : undefined) ??
+        seen.get(serializedKey);
       if (entry === undefined) {
         entry = this.createEntry(keys[index]!, serializedKey);
-        if (this.pending.size >= this.maxBatchSize) {
+        if (this.pending.size >= this.currentMaxBatchSize) {
           this.flush();
         }
       }
@@ -217,6 +257,9 @@ export class BatchFlight<K, V> {
     };
 
     this.pending.set(serializedKey, entry);
+    if (this.coalesceInFlight) {
+      this.inFlight.set(serializedKey, entry);
+    }
     return entry;
   }
 
@@ -283,10 +326,18 @@ export class BatchFlight<K, V> {
     this.pending.clear();
     const rejection = reason !== undefined ? reason : new Error('BatchFlight cleared');
     for (const batch of this.waiting) {
-      for (const entry of batch) entry.reject(rejection);
+      for (const entry of batch) {
+        if (this.coalesceInFlight && this.inFlight.get(entry.serializedKey) === entry) {
+          this.inFlight.delete(entry.serializedKey);
+        }
+        entry.reject(rejection);
+      }
     }
     this.waiting.length = 0;
     for (const entry of entries) {
+      if (this.coalesceInFlight && this.inFlight.get(entry.serializedKey) === entry) {
+        this.inFlight.delete(entry.serializedKey);
+      }
       entry.reject(rejection);
     }
     return count;
@@ -296,13 +347,38 @@ export class BatchFlight<K, V> {
     entries: readonly PendingKey<K, V>[],
     keys: readonly K[],
   ): Promise<void> {
+    const startedAt = this.targetLatencyMs === undefined ? 0 : performance.now();
     try {
       const response = await this.invokeBatch(keys);
+      if (this.targetLatencyMs !== undefined) {
+        this.adaptBatchSize(keys.length, performance.now() - startedAt);
+      }
       this.resolveBatch(entries, keys, response);
     } catch (error) {
+      if (this.targetLatencyMs !== undefined) {
+        this.adaptBatchSize(keys.length, performance.now() - startedAt);
+      }
       for (const entry of entries) {
         entry.reject(error);
       }
+    } finally {
+      if (this.coalesceInFlight) {
+        for (const entry of entries) {
+          if (this.inFlight.get(entry.serializedKey) === entry) {
+            this.inFlight.delete(entry.serializedKey);
+          }
+        }
+      }
+    }
+  }
+
+  // Clipper AIMD controller (NSDI 2017): +1 on SLO-meeting full batches, ×0.5 on overshoot.
+  private adaptBatchSize(batchLength: number, elapsedMs: number): void {
+    const target = this.targetLatencyMs!;
+    if (elapsedMs > target) {
+      this.currentMaxBatchSize = Math.max(1, Math.floor(this.currentMaxBatchSize * 0.5));
+    } else if (batchLength >= this.currentMaxBatchSize) {
+      this.currentMaxBatchSize = Math.min(this.maxBatchSize, this.currentMaxBatchSize + 1);
     }
   }
 

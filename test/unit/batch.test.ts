@@ -420,4 +420,79 @@ describe('BatchFlight', () => {
     await expect(afterClear).resolves.toBe('val:3');
     expect(batches).toEqual([[1, 2], [3]]);
   });
+
+  it('coalesces duplicate keys across flushed/in-flight batches when coalesceInFlight is enabled', async () => {
+    const batches: number[][] = [];
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        batches.push([...keys]);
+        await new Promise((r) => setTimeout(r, 10));
+        return new Map(keys.map((k) => [k, `row:${k}`]));
+      },
+      { maxBatchSize: 2, maxWindowMs: 5, coalesceInFlight: true },
+    );
+
+    // 4 calls over 2 unique keys: indices 0,1 flush immediately; indices 2,3 coalesce onto in-flight entries!
+    const results = await Promise.all([
+      batch.load(1),
+      batch.load(2),
+      batch.load(1),
+      batch.load(2),
+    ]);
+    expect(batches).toEqual([[1, 2]]);
+    expect(results).toEqual(['row:1', 'row:2', 'row:1', 'row:2']);
+
+    // Also verifies loadMany + clear cleanup allow fresh post-settlement loads
+    const batch2 = new BatchFlight<number, string>(
+      async (keys) => keys.map((k) => `fresh:${k}`),
+      { maxBatchSize: 2, maxWindowMs: 50, maxConcurrentBatches: 1, coalesceInFlight: true },
+    );
+    const active = batch2.load(1);
+    batch2.flush();
+    const waiting = batch2.loadMany([2, 3, 2]);
+    expect(batch2.clear('stop')).toBe(2);
+    await expect(waiting).rejects.toBe('stop');
+    await expect(active).resolves.toBe('fresh:1');
+    await expect(batch2.load(2)).resolves.toBe('fresh:2');
+  });
+
+  it('adapts effectiveMaxBatchSize via Clipper AIMD when targetLatencyMs is set', async () => {
+    for (const badTarget of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new BatchFlight(async (keys: readonly number[]) => keys, { targetLatencyMs: badTarget })).toThrow(RangeError);
+    }
+
+    let slow = false;
+    const batch = new BatchFlight<number, number>(
+      async (keys) => {
+        if (slow) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return keys.map((k) => k * 2);
+      },
+      { maxBatchSize: 8, maxWindowMs: 20, targetLatencyMs: 15 },
+    );
+
+    // Initial AIMD ceiling starts conservatively at ceil(maxBatchSize / 4) = 2
+    expect(batch.effectiveMaxBatchSize).toBe(2);
+
+    // Fast full batch meeting SLO -> additive increase (+1 -> 3)
+    await expect(batch.loadMany([1, 2])).resolves.toEqual([2, 4]);
+    expect(batch.effectiveMaxBatchSize).toBe(3);
+
+    // Slow batch exceeding targetLatencyMs -> multiplicative decrease (floor(3 * 0.5) = 1)
+    slow = true;
+    await expect(batch.loadMany([1, 2, 3])).resolves.toEqual([2, 4, 6]);
+    expect(batch.effectiveMaxBatchSize).toBe(1);
+
+    // Failing slow batch also backs off safely (clamped >= 1)
+    const failing = new BatchFlight<number, number>(
+      async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        throw new Error('slow boom');
+      },
+      { maxBatchSize: 8, maxWindowMs: 10, targetLatencyMs: 10 },
+    );
+    await expect(failing.loadMany([1, 2])).rejects.toThrow('slow boom');
+    expect(failing.effectiveMaxBatchSize).toBe(1);
+  });
 });

@@ -9,27 +9,27 @@
   <line x1="68" y1="370.0" x2="598" y2="370.0" stroke="#1e293b" stroke-width="1"/>
   <text x="58" y="374" fill="#94a3b8" font-size="11" text-anchor="end">0 ms</text>
   <line x1="68" y1="296.5" x2="598" y2="296.5" stroke="#1e293b" stroke-width="1"/>
-  <text x="58" y="300.5" fill="#94a3b8" font-size="11" text-anchor="end">44 ms</text>
+  <text x="58" y="300.5" fill="#94a3b8" font-size="11" text-anchor="end">83 ms</text>
   <line x1="68" y1="223.0" x2="598" y2="223.0" stroke="#1e293b" stroke-width="1"/>
-  <text x="58" y="227" fill="#94a3b8" font-size="11" text-anchor="end">89 ms</text>
+  <text x="58" y="227" fill="#94a3b8" font-size="11" text-anchor="end">166 ms</text>
   <line x1="68" y1="149.5" x2="598" y2="149.5" stroke="#1e293b" stroke-width="1"/>
-  <text x="58" y="153.5" fill="#94a3b8" font-size="11" text-anchor="end">133 ms</text>
+  <text x="58" y="153.5" fill="#94a3b8" font-size="11" text-anchor="end">249 ms</text>
   <line x1="68" y1="76.0" x2="598" y2="76.0" stroke="#1e293b" stroke-width="1"/>
-  <text x="58" y="80" fill="#94a3b8" font-size="11" text-anchor="end">178 ms</text>
+  <text x="58" y="80" fill="#94a3b8" font-size="11" text-anchor="end">332 ms</text>
   <line x1="183.9" y1="76" x2="183.9" y2="370" stroke="#334155" stroke-dasharray="4 4" stroke-width="1"/>
   <line x1="299.9" y1="76" x2="299.9" y2="370" stroke="#334155" stroke-dasharray="4 4" stroke-width="1"/>
   <line x1="415.8" y1="76" x2="415.8" y2="370" stroke="#334155" stroke-dasharray="4 4" stroke-width="1"/>
   <line x1="531.8" y1="76" x2="531.8" y2="370" stroke="#334155" stroke-dasharray="4 4" stroke-width="1"/>
-  <path d="M101.1,338.6 L134.3,344.0 L167.4,326.5 L200.5,161.4 L233.6,336.4 L266.8,333.2 L299.9,336.4 L333.0,114.3 L366.1,323.0 L399.3,323.2 L432.4,147.2 L465.5,337.3 L498.6,334.9 L531.8,338.9 L564.9,147.8 L598.0,346.2" fill="none" stroke="#f43f5e" stroke-width="2.5" stroke-linejoin="round"/>
-  <path d="M101.1,338.4 L134.3,346.1 L167.4,346.1 L200.5,329.8 L233.6,343.7 L266.8,348.1 L299.9,344.8 L333.0,344.3 L366.1,348.2 L399.3,335.7 L432.4,344.5 L465.5,335.9 L498.6,340.1 L531.8,338.0 L564.9,348.2 L598.0,349.5" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M101.1,323.4 L134.3,331.3 L167.4,333.0 L200.5,114.3 L233.6,327.8 L266.8,331.7 L299.9,290.7 L333.0,204.6 L366.1,343.6 L399.3,331.0 L432.4,234.5 L465.5,331.3 L498.6,332.2 L531.8,305.7 L564.9,240.4 L598.0,351.2" fill="none" stroke="#f43f5e" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M101.1,331.6 L134.3,315.5 L167.4,339.0 L200.5,340.7 L233.6,356.2 L266.8,339.0 L299.9,342.7 L333.0,330.2 L366.1,343.5 L399.3,344.5 L432.4,335.5 L465.5,339.0 L498.6,338.4 L531.8,345.7 L564.9,348.9 L598.0,343.7" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round"/>
   <text x="333" y="408" fill="#94a3b8" font-size="11" text-anchor="middle">Elapsed Time (dashed lines = invalidation events)</text>
 
   <!-- Left legend -->
   <rect x="76" y="82" width="290" height="44" rx="6" fill="#0f172a" fill-opacity="0.88" stroke="#1e293b"/>
   <rect x="84" y="94" width="12" height="3" fill="#f43f5e"/>
-  <text x="102" y="98" fill="#fda4af" font-size="11">redis.del() (peak 154.4 ms · p99 49.48 ms)</text>
+  <text x="102" y="98" fill="#fda4af" font-size="11">redis.del() (peak 288.5 ms · p99 152.91 ms)</text>
   <rect x="84" y="111" width="12" height="3" fill="#10b981"/>
-  <text x="102" y="115" fill="#6ee7b7" font-size="11">softPurge() (peak 24.3 ms · p99 17.88 ms)</text>
+  <text x="102" y="115" fill="#6ee7b7" font-size="11">softPurge() (peak 61.5 ms · p99 43.38 ms)</text>
 
   <!-- Right panel: Redis chaos outage error rate -->
   <text x="644" y="66" fill="#cbd5e1" font-size="12" font-weight="600">Redis Killed Mid-Traffic — HTTP 5xx %</text>
@@ -45,14 +45,14 @@
   <text x="636" y="153.5" fill="#94a3b8" font-size="11" text-anchor="end">75%</text>
   <line x1="644" y1="76.0" x2="924" y2="76.0" stroke="#1e293b" stroke-width="1"/>
   <text x="636" y="80" fill="#94a3b8" font-size="11" text-anchor="end">100%</text>
-  <path d="M659.6,370.0 L675.1,370.0 L690.7,370.0 L706.2,370.0 L721.8,365.0 L737.3,76.0 L752.9,76.0 L768.4,76.0 L784.0,76.0 L799.6,76.0 L815.1,76.0 L830.7,76.0 L846.2,76.0 L861.8,102.2 L877.3,370.0 L892.9,370.0 L908.4,370.0 L924.0,370.0" fill="none" stroke="#f43f5e" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M659.6,370.0 L675.1,370.0 L690.7,370.0 L706.2,370.0 L721.8,370.0 L737.3,76.0 L752.9,76.0 L768.4,76.0 L784.0,76.0 L799.6,76.0 L815.1,76.0 L830.7,76.0 L846.2,76.0 L861.8,330.0 L877.3,370.0 L892.9,370.0 L908.4,370.0 L924.0,370.0" fill="none" stroke="#f43f5e" stroke-width="2.5" stroke-linejoin="round"/>
   <path d="M659.6,370.0 L675.1,370.0 L690.7,370.0 L706.2,370.0 L721.8,370.0 L737.3,370.0 L752.9,370.0 L768.4,370.0 L784.0,370.0 L799.6,370.0 L815.1,370.0 L830.7,370.0 L846.2,370.0 L861.8,370.0 L877.3,370.0 L892.9,370.0 L908.4,370.0 L924.0,370.0" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linejoin="round"/>
   <text x="784" y="408" fill="#94a3b8" font-size="11" text-anchor="middle">Elapsed Time (TCP dropped live)</text>
 
   <!-- Right legend -->
   <rect x="652" y="98" width="196" height="44" rx="6" fill="#0f172a" fill-opacity="0.90" stroke="#1e293b"/>
   <rect x="660" y="110" width="12" height="3" fill="#f43f5e"/>
-  <text x="677" y="114" fill="#fda4af" font-size="11">Naive Redis (50.34% err)</text>
+  <text x="677" y="114" fill="#fda4af" font-size="11">Naive Redis (48.07% err)</text>
   <rect x="660" y="127" width="12" height="3" fill="#10b981"/>
   <text x="677" y="131" fill="#6ee7b7" font-size="11">flight-shield (0% err)</text>
 </svg>

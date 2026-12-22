@@ -11,7 +11,7 @@ export type {
 export { serializeKey } from './serializer.js';
 export { MemoryCacheAdapter, StampedeShield } from './shield.js';
 export { TieredCacheAdapter } from './tiered.js';
-export type { TieredCacheAdapterOptions } from './tiered.js';
+export type { TieredCacheAdapterOptions, TieredCircuitBreakerOptions } from './tiered.js';
 export {
   defaultSingleFlight,
   singleFlight,
@@ -22,6 +22,7 @@ export type {
   CacheAdapter,
   CacheHitStatus,
   CacheOperation,
+  EvictionPolicy,
   MemoryCacheAdapterOptions,
   ShieldEnvelope,
   ShieldOptions,

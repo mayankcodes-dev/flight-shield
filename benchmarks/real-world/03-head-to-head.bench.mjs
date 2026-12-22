@@ -118,6 +118,9 @@ try {
   const fsMem = new StampedeShield(new MemoryCacheAdapter({ maxEntries: 1_000 }));
   await fsMem.getOrSet('k', fastLoader, { ttlMs: 60_000, beta: 0 });
 
+  const fsMemSieve = new StampedeShield(new MemoryCacheAdapter({ maxEntries: 1_000, evictionPolicy: 'sieve' }));
+  await fsMemSieve.getOrSet('k', fastLoader, { ttlMs: 60_000, beta: 0 });
+
   const acdMem = createAcdCache({ ttl: 60, storage: { type: 'memory', options: { size: 1_000 } } });
   acdMem.define('getItem', fastLoader);
   await acdMem.getItem('k');
@@ -131,7 +134,8 @@ try {
   await bentoMem.getOrSet({ key: 'k', ttl: '60s', factory: fastLoader });
 
   const memoryResults = [
-    await benchLoop('flight-shield (Memory)', MEM_OPS, () => fsMem.getOrSet('k', fastLoader, { ttlMs: 60_000, beta: 0 })),
+    await benchLoop('flight-shield (Memory, LRU)', MEM_OPS, () => fsMem.getOrSet('k', fastLoader, { ttlMs: 60_000, beta: 0 })),
+    await benchLoop('flight-shield (Memory, SIEVE NSDI\'24)', MEM_OPS, () => fsMemSieve.getOrSet('k', fastLoader, { ttlMs: 60_000, beta: 0 })),
     await benchLoop('async-cache-dedupe (Memory)', MEM_OPS, () => acdMem.getItem('k')),
     await benchLoop('bentocache (L1 serialize:false)', MEM_OPS, () => bentoMem.getOrSet({ key: 'k', ttl: '60s', factory: fastLoader })),
   ];
@@ -152,7 +156,7 @@ try {
   });
   await bentoRedis.getOrSet({ key: 'k', ttl: '60s', factory: fastLoader });
 
-  // Also test flight-shield TieredCacheAdapter (L1 + Redis L2) and bentocache L1+L2!
+  // Also test flight-shield TieredCacheAdapter (LRU & SIEVE L1 + Redis L2) and bentocache L1+L2!
   const fsTiered = new StampedeShield(
     new TieredCacheAdapter({
       l1: new MemoryCacheAdapter({ maxEntries: 1_000 }),
@@ -161,6 +165,15 @@ try {
     }),
   );
   await fsTiered.getOrSet('k', fastLoader, { ttlMs: 60_000, staleTtlMs: 60_000, beta: 0 });
+
+  const fsTieredSieve = new StampedeShield(
+    new TieredCacheAdapter({
+      l1: new MemoryCacheAdapter({ maxEntries: 1_000, evictionPolicy: 'sieve' }),
+      l2: createRedisAdapter(redisA, { prefix: 'h2h:fstiersieve:' }),
+      l1TtlCapMs: 30_000,
+    }),
+  );
+  await fsTieredSieve.getOrSet('k', fastLoader, { ttlMs: 60_000, staleTtlMs: 60_000, beta: 0 });
 
   const bentoTiered = new BentoCache({
     default: 'tiered',
@@ -179,8 +192,52 @@ try {
   ];
 
   const tieredResults = [
-    await benchLoop('flight-shield (L1 + Redis L2)', MEM_OPS, () => fsTiered.getOrSet('k', fastLoader, { ttlMs: 60_000, staleTtlMs: 60_000, beta: 0 })),
+    await benchLoop('flight-shield (L1 LRU + Redis L2)', MEM_OPS, () => fsTiered.getOrSet('k', fastLoader, { ttlMs: 60_000, staleTtlMs: 60_000, beta: 0 })),
+    await benchLoop('flight-shield (L1 SIEVE + Redis L2)', MEM_OPS, () => fsTieredSieve.getOrSet('k', fastLoader, { ttlMs: 60_000, staleTtlMs: 60_000, beta: 0 })),
     await benchLoop('bentocache (L1 + Redis L2)', MEM_OPS, () => bentoTiered.getOrSet({ key: 'k', ttl: '60s', factory: fastLoader })),
+  ];
+
+  // --- 4. Eviction Hit Ratio under Zipfian (s=1.0) + 25% one-hit-wonder bot scan pollution ---
+  const vocab = 5_000;
+  const traceLen = 60_000;
+  const cap = 500;
+  const weights = new Float64Array(vocab);
+  let wSum = 0;
+  for (let i = 0; i < vocab; i += 1) { wSum += 1 / (i + 1); weights[i] = wSum; }
+  let seed = 123456789;
+  const nextRand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const trace = new Array(traceLen);
+  for (let i = 0; i < traceLen; i += 1) {
+    if ((i & 3) === 0) { trace[i] = `bot:${i}`; continue; }
+    const r = nextRand() * wSum;
+    let lo = 0; let hi = vocab - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (weights[mid] < r) lo = mid + 1; else hi = mid; }
+    trace[i] = `item:${lo}`;
+  }
+  const measureHitRatio = (policy) => {
+    const adapter = new MemoryCacheAdapter({ maxEntries: cap, evictionPolicy: policy });
+    const now = Date.now();
+    const env = { value: 1, deltaMs: 1, expiry: now + 60_000, staleExpiry: now + 60_000 };
+    let hits = 0;
+    const t0 = performance.now();
+    for (let i = 0; i < trace.length; i += 1) {
+      const k = trace[i];
+      if (adapter.get(k) !== undefined) hits += 1;
+      else adapter.set(k, env, 60_000);
+    }
+    return {
+      policy,
+      capacity: cap,
+      requests: trace.length,
+      hits,
+      hitRatioPct: Number(((hits / trace.length) * 100).toFixed(2)),
+      wallMs: Number((performance.now() - t0).toFixed(2)),
+    };
+  };
+  const evictionResults = [
+    measureHitRatio('lru'),
+    measureHitRatio('sieve'),
+    measureHitRatio('s3-fifo'),
   ];
 
   // --- 3. Cold-miss thundering herd (200 concurrent callers, real Redis L2) ---
@@ -211,6 +268,7 @@ try {
     redisL2HotReads: redisResults,
     tieredL1L2HotReads: tieredResults,
     coldHerd200: herdResults,
+    evictionZipfScan: evictionResults,
   };
 
   writeFileSync(resolve(RESULTS_DIR, '03-head-to-head.json'), JSON.stringify(report, null, 2));
@@ -247,6 +305,13 @@ try {
   console.log('| --- | ---: | ---: | ---: | ---: |');
   for (const r of herdResults) {
     console.log(`| ${r.library} | ${r.dbCalls} | ${r.p50Ms} ms | ${r.p99Ms} ms | ${r.wallMs} ms |`);
+  }
+
+  console.log(`\n=== Eviction Hit Ratio (Zipf s=1.0 + 25% one-hit-wonder scan, cap=${cap}, ${traceLen} ops) ===`);
+  console.log('| Policy | Hits | Hit Ratio | Wall |');
+  console.log('| --- | ---: | ---: | ---: |');
+  for (const r of evictionResults) {
+    console.log(`| ${r.policy} | ${r.hits.toLocaleString()} | ${r.hitRatioPct}% | ${r.wallMs} ms |`);
   }
 } finally {
   redisA.disconnect();

@@ -158,6 +158,19 @@ function compareQueryPart(left: string, right: string): number {
 }
 
 function canonicalizeUrl(rawUrl: string): string {
+  // Fast path: plain root-relative paths with no query, fragment, escapes, or dot segments.
+  if (
+    rawUrl.length > 0 &&
+    rawUrl.charCodeAt(0) === 47 &&
+    rawUrl.charCodeAt(1) !== 47 &&
+    rawUrl.indexOf('?') === -1 &&
+    rawUrl.indexOf('\\') === -1 &&
+    rawUrl.indexOf('#') === -1 &&
+    rawUrl.indexOf('%') === -1 &&
+    rawUrl.indexOf('/.') === -1
+  ) {
+    return rawUrl;
+  }
   const isAbsolute = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
   const trimmed = isAbsolute ? rawUrl : rawUrl.trimStart();
   const slashPrefix = !isAbsolute ? (trimmed.match(/^[/\\]{2,}/)?.[0] ?? '') : '';
@@ -648,8 +661,12 @@ export function withExpressShield<
         return;
       }
 
-      for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
-        res.setHeader(name, value);
+      if (!debugHeaders) {
+        res.setHeader(headerName, statusToHeader(result.status));
+      } else {
+        for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
+          res.setHeader(name, value);
+        }
       }
       sendJson(result.value);
     } catch (error) {
@@ -695,8 +712,12 @@ export function withFastifyShield<
         { ...baseShieldOptions, signal },
       );
 
-      for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
-        reply.header(name, value);
+      if (!debugHeaders) {
+        reply.header(headerName, statusToHeader(result.status));
+      } else {
+        for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
+          reply.header(name, value);
+        }
       }
       return result.value;
     } finally {

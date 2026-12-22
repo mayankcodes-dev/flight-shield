@@ -214,13 +214,14 @@ try {
   const swrShield = new StampedeShield(
     createRedisAdapter(redisShield, { prefix: 'bench:swr:' }),
   );
-  const tieredL1 = new MemoryCacheAdapter({ maxEntries: 500, maxBytes: 8 * 1024 * 1024 });
+  const tieredL1 = new MemoryCacheAdapter({ maxEntries: 500, maxBytes: 8 * 1024 * 1024, evictionPolicy: 'sieve' });
   const tieredShield = new StampedeShield(
     new TieredCacheAdapter({
       l1: tieredL1,
       l2: createRedisAdapter(redisTiered, { prefix: 'bench:tier:' }),
       l1TtlCapMs: 30_000,
       onL2Error: () => {},
+      circuitBreaker: { failureThreshold: 2, cooldownMs: 1_000 },
     }),
   );
 
@@ -415,6 +416,51 @@ try {
       },
     });
 
+    // ------------------------------------------------------------------
+    // Phase D: L1-miss latency during Redis outage (no breaker vs circuitBreaker)
+    // ------------------------------------------------------------------
+    const noBreakerTiered = new TieredCacheAdapter({
+      l1: new MemoryCacheAdapter({ maxEntries: 500 }),
+      l2: createRedisAdapter(redisTiered, { prefix: 'bench:nocb:' }),
+      onL2Error: () => {},
+    });
+    const withBreakerTiered = new TieredCacheAdapter({
+      l1: new MemoryCacheAdapter({ maxEntries: 500 }),
+      l2: createRedisAdapter(redisTiered, { prefix: 'bench:cb:' }),
+      onL2Error: () => {},
+      circuitBreaker: { failureThreshold: 2, cooldownMs: 5_000 },
+    });
+    chaosProxy.drop();
+    await new Promise((r) => setTimeout(r, 150));
+    const missSamplesNoCb = [];
+    for (let i = 0; i < 10; i += 1) {
+      const s = performance.now();
+      await noBreakerTiered.get(`cold-nocb:${i}`);
+      missSamplesNoCb.push(performance.now() - s);
+    }
+    const missSamplesCb = [];
+    for (let i = 0; i < 10; i += 1) {
+      const s = performance.now();
+      await withBreakerTiered.get(`cold-cb:${i}`);
+      missSamplesCb.push(performance.now() - s);
+    }
+    chaosProxy.restore();
+    missSamplesNoCb.sort((a, b) => a - b);
+    missSamplesCb.sort((a, b) => a - b);
+    const l1MissDuringOutage = {
+      lookups: 10,
+      withoutCircuitBreaker: {
+        p50Ms: Number(percentile(missSamplesNoCb, 50).toFixed(3)),
+        p99Ms: Number(percentile(missSamplesNoCb, 99).toFixed(3)),
+        totalMs: Number(missSamplesNoCb.reduce((a, b) => a + b, 0).toFixed(2)),
+      },
+      withCircuitBreaker: {
+        p50Ms: Number(percentile(missSamplesCb, 50).toFixed(3)),
+        p99Ms: Number(percentile(missSamplesCb, 99).toFixed(3)),
+        totalMs: Number(missSamplesCb.reduce((a, b) => a + b, 0).toFixed(2)),
+      },
+    };
+
     const report = {
       benchmark: 'postgres-redis-chaos',
       nodeVersion: process.version,
@@ -470,6 +516,7 @@ try {
           buckets: bucketize(chaosShieldRun.samples, chaosShieldRun.originMs, 200, chaosDurationMs),
         },
       },
+      l1MissDuringOutage,
     };
 
     writeFileSync(resolve(RESULTS_DIR, '01-postgres-redis-chaos.json'), JSON.stringify(report, null, 2));
@@ -488,6 +535,10 @@ try {
     console.log('\n=== Phase C: Redis TCP Killed Mid-Traffic (1.0s–2.6s outage, 25 VUs) ===');
     console.log(`Naive Redis  : ${chaosNaiveRun.requests} reqs | ${chaosNaiveRun.errors} errors (${chaosNaiveRun.errorPct}%) | p99=${chaosNaiveRun.overallP99Ms} ms`);
     console.log(`flight-shield: ${chaosShieldRun.requests} reqs | ${chaosShieldRun.errors} errors (${chaosShieldRun.errorPct}%) | p99=${chaosShieldRun.overallP99Ms} ms`);
+
+    console.log('\n=== Phase D: 10 L1-Misses During Redis Outage (Tail-Latency Circuit Breaker) ===');
+    console.log(`Without breaker: total=${l1MissDuringOutage.withoutCircuitBreaker.totalMs} ms | p50=${l1MissDuringOutage.withoutCircuitBreaker.p50Ms} ms | p99=${l1MissDuringOutage.withoutCircuitBreaker.p99Ms} ms`);
+    console.log(`With breaker   : total=${l1MissDuringOutage.withCircuitBreaker.totalMs} ms | p50=${l1MissDuringOutage.withCircuitBreaker.p50Ms} ms | p99=${l1MissDuringOutage.withCircuitBreaker.p99Ms} ms`);
   } finally {
     keepAliveAgent.destroy();
     await new Promise((resolve) => server.close(() => resolve()));
