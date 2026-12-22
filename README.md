@@ -485,7 +485,7 @@ serializeKey(new Set([1, "1"])); // distinct: number:1 vs string:"1"
 <details>
 <summary>flight-shield/http — 3-line wrappers for Web, Next.js, Cloudflare Workers, Bun, Deno, Hono, Express, Fastify</summary>
 
-`flight-shield/http` is a zero-dependency, zero-peerDep subpath export built on pure Web Standard APIs. It automatically bypasses non-`GET`/`HEAD` requests, caches `2xx` responses (skipping `Cache-Control: private` and `no-store`), strips `set-cookie`/`set-cookie2`, stores JSON-serializable response snapshots (UTF-8 / chunked base64, null-body safe for `204`/`304`/`HEAD`) so concurrent callers never hit `Body already read` and Redis/Upstash adapters work seamlessly, emits `X-Cache: FRESH | STALE | MISS`, wires cancellation signals and `waitUntil`, and fails open with `onCacheError`.
+`flight-shield/http` is a zero-dependency, zero-peerDep subpath export built on pure Web Standard APIs. It automatically bypasses non-`GET`/`HEAD` requests, caches `2xx` responses (skipping `Cache-Control: private`, `no-store`, and `no-cache`), strips `set-cookie`/`set-cookie2`, stores JSON-serializable response snapshots (UTF-8 / chunked base64, null-body safe for `204`/`304`/`HEAD`) so concurrent callers never hit `Body already read` and Redis/Upstash adapters work seamlessly, emits `X-Cache: FRESH | STALE | MISS`, wires cancellation signals and `waitUntil`, and fails open with `onCacheError`.
 
 ### Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve (`withWebShield`)
 

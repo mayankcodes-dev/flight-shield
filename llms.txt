@@ -113,7 +113,7 @@ import type {
 - `withFastifyShield(shield, handler, options?)` — Fastify wrapper with raw disconnect abort.
 - `createHttpShield(shield, defaults?)` — shared defaults factory (`ttlMs`, `staleTtlMs`, `softTimeoutMs`, `onCacheError`, `waitUntil`, `headerName`, `debugHeaders`, `methods`) returning `{ shield, web, hono, express, fastify }`.
 - `defaultHttpKey(request)` — `${METHOD}:${origin}${pathname}?sortedParams`.
-- Safe defaults: bypasses non-`GET`/`HEAD` and `Range` requests, skips non-2xx, `206 Partial Content`, `Vary: */Authorization/Cookie`, and `Cache-Control: private`/`no-store`, strips `set-cookie`/`set-cookie2`, sorts query params by UTF-16 code unit, opt-in `debugHeaders`.
+- Safe defaults: bypasses non-`GET`/`HEAD` and `Range` requests, skips non-2xx, `206 Partial Content`, `Vary: */Authorization/Cookie`, and `Cache-Control: private`/`no-store`/`no-cache`, strips `set-cookie`/`set-cookie2`, sorts query params by UTF-16 code unit, opt-in `debugHeaders`.
 
 ### Research Foundation & Standards Compliance
 
@@ -131,7 +131,7 @@ Deterministic, type-tagged serialization handling `BigInt`, circular refs (`ref:
 - Do NOT coalesce write mutations (`INSERT`, `UPDATE`, `DELETE`).
 - Do NOT use `cache.delete()` after updates when `staleTtlMs > 0`; call `shield.softPurge(key)`.
 - Always pass `pxMs` (not `envelope.expiry`) to external TTL commands (`PX`).
-- Do NOT cache `set-cookie` or `private` / `no-store` responses.
+- Do NOT cache `set-cookie` or `private` / `no-store` / `no-cache` responses.
 
 - `shouldCache` / `ttlMs` / `clone` are per-call options on `StampedeShield`; keep `shouldCache: (v) => v !== null` when avoiding 404 caching while coalescing reads.
 

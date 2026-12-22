@@ -37,7 +37,9 @@ export interface WebShieldOptions
   key?: string | ((request: Request) => string) | undefined;
   /**
    * Predicate deciding whether a `Response` may be stored in cache.
-   * Defaults to caching `2xx` responses without `Cache-Control: no-store` or `private`.
+   * Defaults to caching `2xx` responses (excluding `206`) without
+   * `Cache-Control: no-store`, `private`, or `no-cache`.
+   * Pass a custom `shouldCacheResponse` to override this default.
    */
   shouldCacheResponse?: ((response: Response) => boolean) | undefined;
   /**
@@ -210,19 +212,56 @@ export function defaultHttpKey(request: Request): string {
   return `${request.method.toUpperCase()}:${canonicalizeUrl(request.url)}`;
 }
 
+const UNCACHEABLE_CACHE_CONTROL = new Set(['no-store', 'private', 'no-cache']);
+
+function hasCacheControlDirective(header: string, targets: ReadonlySet<string>): boolean {
+  const lower = header.toLowerCase();
+  let i = 0;
+  while (i < lower.length) {
+    while (i < lower.length && (lower[i] === ' ' || lower[i] === '\t' || lower[i] === ',')) {
+      i += 1;
+    }
+    const nameStart = i;
+    while (
+      i < lower.length &&
+      lower[i] !== '=' &&
+      lower[i] !== ',' &&
+      lower[i] !== ' ' &&
+      lower[i] !== '\t'
+    ) {
+      i += 1;
+    }
+    if (i > nameStart && targets.has(lower.slice(nameStart, i))) {
+      return true;
+    }
+    while (i < lower.length && lower[i] !== ',') {
+      if (lower[i] === '"') {
+        i += 1;
+        while (i < lower.length) {
+          if (lower[i] === '\\' && i + 1 < lower.length) {
+            i += 2;
+          } else if (lower[i] === '"') {
+            i += 1;
+            break;
+          } else {
+            i += 1;
+          }
+        }
+      } else {
+        i += 1;
+      }
+    }
+  }
+  return false;
+}
+
 function defaultShouldCacheResponse(response: Response): boolean {
   if (response.status < 200 || response.status >= 300 || response.status === 206) {
     return false;
   }
   const cacheControl = response.headers.get('cache-control');
-  if (cacheControl !== null) {
-    const directives = cacheControl
-      .toLowerCase()
-      .split(',')
-      .map((part) => part.trim().split('=')[0]?.trim());
-    if (directives.includes('no-store') || directives.includes('private')) {
-      return false;
-    }
+  if (cacheControl !== null && hasCacheControlDirective(cacheControl, UNCACHEABLE_CACHE_CONTROL)) {
+    return false;
   }
   const vary = response.headers.get('vary');
   if (vary !== null) {

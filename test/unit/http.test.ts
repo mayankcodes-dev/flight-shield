@@ -876,4 +876,143 @@ describe('flight-shield/http unit tests', () => {
       vi.useRealTimers();
     }
   });
+
+  it('skips caching Cache-Control: no-cache responses in withWebShield', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json(
+          { version: originCalls },
+          { headers: { 'cache-control': 'no-cache' } },
+        );
+      },
+      { ttlMs: 60_000, staleTtlMs: 60_000, beta: 0 },
+    );
+
+    const first = await handler(new Request('https://example.com/no-cache'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(await first.json()).toEqual({ version: 1 });
+
+    const second = await handler(new Request('https://example.com/no-cache'));
+    expect(second.headers.get('x-cache')).toBe('MISS');
+    expect(await second.json()).toEqual({ version: 2 });
+    expect(originCalls).toBe(2);
+  });
+
+  it.each([
+    'NO-CACHE',
+    'no-cache="set-cookie"',
+    'no-cache="Set-Cookie, Authorization"',
+    'no-cache, max-age=60',
+    'public, no-cache',
+  ])('skips caching Cache-Control directive variant %j in withWebShield', async (cacheControl) => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json({ call: originCalls }, { headers: { 'cache-control': cacheControl } });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const first = await handler(new Request('https://example.com/variant'));
+    const second = await handler(new Request('https://example.com/variant'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('MISS');
+    expect(await first.json()).toEqual({ call: 1 });
+    expect(await second.json()).toEqual({ call: 2 });
+    expect(originCalls).toBe(2);
+  });
+
+  it.each([
+    'must-revalidate',
+    'public, max-age=60, must-revalidate',
+    'max-age=60, ext="a, no-cache"',
+  ])('continues caching unrelated Cache-Control header %j in withWebShield', async (cacheControl) => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json({ call: originCalls }, { headers: { 'cache-control': cacheControl } });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const first = await handler(new Request('https://example.com/cacheable'));
+    const second = await handler(new Request('https://example.com/cacheable'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('FRESH');
+    expect(await second.json()).toEqual({ call: 1 });
+    expect(originCalls).toBe(1);
+  });
+
+  it.each([
+    'no-cache',
+    'NO-CACHE',
+    'no-cache="set-cookie"',
+    'no-cache="Set-Cookie, Authorization"',
+    'no-cache, max-age=60',
+    'public, no-cache',
+  ])('skips caching Cache-Control %j responses in withHonoShield', async (cacheControl) => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const middleware = withHonoShield(shield, { ttlMs: 60_000, beta: 0 });
+    let originCalls = 0;
+
+    const run = async () => {
+      const ctx: HonoContextLike = {
+        req: { raw: new Request('https://hono.dev/no-cache') },
+        res: new Response('placeholder'),
+      };
+      await middleware(ctx, async () => {
+        originCalls += 1;
+        ctx.res = Response.json(
+          { call: originCalls },
+          { headers: { 'cache-control': cacheControl } },
+        );
+      });
+      return ctx.res;
+    };
+
+    const first = await run();
+    const second = await run();
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('MISS');
+    expect(await first.json()).toEqual({ call: 1 });
+    expect(await second.json()).toEqual({ call: 2 });
+    expect(originCalls).toBe(2);
+  });
+
+  it('allows custom shouldCacheResponse to cache Cache-Control: no-cache responses', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json(
+          { call: originCalls },
+          { headers: { 'cache-control': 'no-cache' } },
+        );
+      },
+      {
+        ttlMs: 60_000,
+        beta: 0,
+        shouldCacheResponse: (res) => res.ok,
+      },
+    );
+
+    const first = await handler(new Request('https://example.com/override'));
+    const second = await handler(new Request('https://example.com/override'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('FRESH');
+    expect(await second.json()).toEqual({ call: 1 });
+    expect(originCalls).toBe(1);
+  });
 });
