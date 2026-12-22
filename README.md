@@ -337,7 +337,7 @@ Contract for custom adapters:
 - Always expire stored entries using `pxMs` (equal to `ttlMs + staleTtlMs`), not `envelope.expiry`. Using `envelope.expiry` drops stale entries before the stale window runs.
 - Return `undefined` or `null` on a miss.
 
-`MemoryCacheAdapter<T>`: bounded LRU cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries?, maxBytes?, sizeOf? })`). Defaults to `maxEntries: 1_000` and unbounded `maxBytes`. When `maxBytes` is set, entries are evicted least-recently-used until `byteSize <= maxBytes` (purging expired entries first), and single entries larger than `maxBytes` are skipped cleanly. Defaults to a zero-allocation UTF-8 / JSON size estimator (`sizeOf` overrides it). Exposes `.size`, `.byteSize`, `.maxEntries`, `.maxBytes`, `.get()`, `.set()`, `.delete()`, and `.clear()`.
+`MemoryCacheAdapter<T>`: bounded LRU cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries?, maxBytes?, sizeOf? })`). Defaults to `maxEntries: 1_000` and unbounded `maxBytes`. When `maxBytes` is set, entries are evicted least-recently-used until `byteSize <= maxBytes` (purging expired entries first), and single entries larger than `maxBytes` are skipped cleanly. Defaults to a zero-allocation UTF-8 / JSON size estimator (`sizeOf` overrides it). Exposes `.size`, `.byteSize`, `.maxEntries`, `.maxBytes`, `.get()`, `.set()`, `.delete()`, `.clear()`, `.has(key)`, and `.keys()`. The inspection helpers do not promote entries in LRU order: `.has(key)` checks and removes the requested entry if its hard storage TTL has expired, while `.keys()` prunes expired entries and returns a snapshot of live keys in LRU-to-MRU order.
 
 ### L1 + L2 tiered cache (`TieredCacheAdapter`)
 

@@ -85,6 +85,68 @@ describe('MemoryCacheAdapter', () => {
     expect(cache.byteSize).toBe(16);
   });
 
+  it('checks hard expiry without promoting entries, including falsey cached values', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const cache = new MemoryCacheAdapter<string>(2);
+    const envelope = (value: string) => ({
+      value,
+      deltaMs: 1,
+      expiry: 1_002,
+      staleExpiry: 1_010,
+    });
+    expect(cache.has('missing')).toBe(false);
+    cache.set('old', envelope(''), 10);
+    cache.set('recent', envelope('value'), 10);
+
+    clock.mockReturnValue(1_003);
+    expect(cache.has('old')).toBe(true);
+    cache.set('new', envelope('next'), 10);
+    expect(cache.has('old')).toBe(false);
+    expect(cache.has('recent')).toBe(true);
+
+    clock.mockReturnValue(1_010);
+    expect(cache.has('recent')).toBe(false);
+    expect(cache.has('recent')).toBe(false);
+    expect(cache.keys()).toEqual(['new']);
+    expect(cache.size).toBe(1);
+    expect(cache.byteSize).toBe(7);
+  });
+
+  it('returns a snapshot of live keys in LRU-to-MRU order and prunes expired entries', () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const cache = new MemoryCacheAdapter<string>({ maxEntries: 3, sizeOf: () => 10 });
+    const envelope = (value: string) => ({
+      value,
+      deltaMs: 1,
+      expiry: 1_001,
+      staleExpiry: 2_000,
+    });
+    expect(cache.keys()).toEqual([]);
+    cache.set('old', envelope('a'), 100);
+    cache.set('expired', envelope('b'), 10);
+    cache.set('recent', envelope('c'), 100);
+    expect(cache.keys()).toEqual(['old', 'expired', 'recent']);
+
+    clock.mockReturnValue(1_010);
+    const snapshot = cache.keys();
+    expect(snapshot).toEqual(['old', 'recent']);
+    expect(cache.byteSize).toBe(20);
+    expect(cache.size).toBe(2);
+    snapshot.reverse();
+    snapshot.push('unrelated');
+    expect(cache.keys()).toEqual(['old', 'recent']);
+
+    expect(cache.get('old')?.value).toBe('a');
+    expect(cache.keys()).toEqual(['recent', 'old']);
+    cache.set('third', envelope('d'), 100);
+    cache.set('fourth', envelope('e'), 100);
+    expect(cache.keys()).toEqual(['old', 'third', 'fourth']);
+    expect(cache.has('recent')).toBe(false);
+    expect(cache.byteSize).toBe(30);
+    cache.clear();
+    expect(cache.keys()).toEqual([]);
+  });
+
   it('evicts expired entries on .get() and .size access', async () => {
     const cache = new MemoryCacheAdapter<string>(10);
     const mkEnv = (v: string) => ({

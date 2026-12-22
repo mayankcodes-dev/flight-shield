@@ -91,7 +91,7 @@ import type {
   - `waitUntil?: (promise: Promise<unknown>) => void`
   - `onCacheError?: (error, op: "get" | "set" | "delete", key) => void | Promise<void>`
   - `onBackgroundError?: (error, key) => void | Promise<void>`
-- `MemoryCacheAdapter<T>(maxEntries | { maxEntries?, maxBytes?, sizeOf? })`: LRU cache with entry count (`1_000`) and optional byte budget (`maxBytes` / `sizeOf`), exposing `size`, `byteSize`, `maxEntries`, and `maxBytes`.
+- `MemoryCacheAdapter<T>(maxEntries | { maxEntries?, maxBytes?, sizeOf? })`: LRU cache with entry count (`1_000`) and optional byte budget (`maxBytes` / `sizeOf`), exposing `size`, `byteSize`, `maxEntries`, and `maxBytes`. `has(key)` checks for a live entry and prunes that entry if expired; `keys()` prunes expired entries and returns a snapshot of live keys in LRU-to-MRU order. Neither method promotes entries.
 - `TieredCacheAdapter<T>({ l1, l2, l1TtlCapMs?, onL2Error? })`: L1 + L2 composable adapter with non-extending L2->L1 backfill and L2 outage fallback. Sibling pods retain their local L1 copy until `l1TtlCapMs` elapses after another pod calls `softPurge()`.
 - `createRedisAdapter(client, { prefix?, mode?, serialize?, deserialize? })`: zero-dep adapter for `node-redis`, `ioredis` (auto-detected via `typeof client.status === 'string'`), and Upstash Redis (**pass `mode: 'upstash'` explicitly**) using `pxMs` (`ttlMs + staleTtlMs`).
 

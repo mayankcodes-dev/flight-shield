@@ -402,6 +402,25 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     return this.currentBytes;
   }
 
+  /** Check for a live entry without promoting it in LRU order. */
+  has(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (entry === undefined) {
+      return false;
+    }
+    if (entry.expiresAt <= Date.now()) {
+      this.deleteEntry(key, entry);
+      return false;
+    }
+    return true;
+  }
+
+  /** Return a snapshot of live keys in least-to-most-recently-used order. */
+  keys(): string[] {
+    this.removeExpired();
+    return Array.from(this.entries.keys());
+  }
+
   get(key: string): ShieldEnvelope<T> | undefined {
     const entry = this.entries.get(key);
     if (entry === undefined) {
