@@ -602,4 +602,115 @@ describe('flight-shield/http unit tests', () => {
       'GET://evil.com/admin?a=1&b=2',
     ]);
   });
+
+  it('regression #71: skips caching 206 Partial Content and bypasses cache for Range requests', async () => {
+    // 1. Web: origin returning 206 (even without a Range request header) must not cache it.
+    const partialShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let partialCalls = 0;
+    const partialHandler = withWebShield(
+      partialShield,
+      async () => {
+        partialCalls += 1;
+        if (partialCalls === 1) {
+          return new Response('abcd', {
+            status: 206,
+            headers: { 'content-range': 'bytes 0-3/10', 'content-type': 'text/plain' },
+          });
+        }
+        return new Response('abcdefghij', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const firstPartial = await partialHandler(new Request('https://example.com/partial'));
+    expect(firstPartial.status).toBe(206);
+    expect(firstPartial.headers.get('X-Cache')).toBe('MISS');
+    expect(await firstPartial.text()).toBe('abcd');
+
+    const fullAfterPartial = await partialHandler(new Request('https://example.com/partial'));
+    expect(fullAfterPartial.status).toBe(200);
+    expect(fullAfterPartial.headers.get('X-Cache')).toBe('MISS');
+    expect(await fullAfterPartial.text()).toBe('abcdefghij');
+
+    const cachedFull = await partialHandler(new Request('https://example.com/partial'));
+    expect(cachedFull.status).toBe(200);
+    expect(cachedFull.headers.get('X-Cache')).toBe('FRESH');
+    expect(await cachedFull.text()).toBe('abcdefghij');
+
+    // 2. Web: Range request before and after full GET must never poison or receive cached 200.
+    const rangeShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const rangeHandler = withWebShield(
+      rangeShield,
+      async (req) => {
+        if (req.headers.get('range') === 'bytes=0-3') {
+          return new Response('abcd', {
+            status: 206,
+            headers: { 'content-range': 'bytes 0-3/10', 'content-type': 'text/plain' },
+          });
+        }
+        return new Response('abcdefghij', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const sliceFirst = await rangeHandler(
+      new Request('https://example.com/file', { headers: { range: 'bytes=0-3' } }),
+    );
+    expect(sliceFirst.status).toBe(206);
+    expect(await sliceFirst.text()).toBe('abcd');
+
+    const fullAfterSlice = await rangeHandler(new Request('https://example.com/file'));
+    expect(fullAfterSlice.status).toBe(200);
+    expect(fullAfterSlice.headers.get('X-Cache')).toBe('MISS');
+    expect(await fullAfterSlice.text()).toBe('abcdefghij');
+
+    const sliceAfterFull = await rangeHandler(
+      new Request('https://example.com/file', { headers: { range: 'bytes=0-3' } }),
+    );
+    expect(sliceAfterFull.status).toBe(206);
+    expect(await sliceAfterFull.text()).toBe('abcd');
+
+    // 3. Hono: Range requests bypass caching in both directions.
+    const honoShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const honoMw = withHonoShield(honoShield, { ttlMs: 60_000, beta: 0 });
+    const runHono = async (headers?: Record<string, string>) => {
+      const ctx: HonoContextLike = {
+        req: { raw: new Request('https://hono.dev/file', { headers }) },
+        res: new Response('placeholder', { status: 200 }),
+      };
+      await honoMw(ctx, async () => {
+        if (ctx.req.raw.headers.get('range') === 'bytes=0-3') {
+          ctx.res = new Response('abcd', {
+            status: 206,
+            headers: { 'content-range': 'bytes 0-3/10', 'content-type': 'text/plain' },
+          });
+        } else {
+          ctx.res = new Response('abcdefghij', {
+            status: 200,
+            headers: { 'content-type': 'text/plain' },
+          });
+        }
+      });
+      return ctx.res;
+    };
+
+    const hSlice1 = await runHono({ range: 'bytes=0-3' });
+    expect(hSlice1.status).toBe(206);
+    expect(await hSlice1.text()).toBe('abcd');
+
+    const hFull = await runHono();
+    expect(hFull.status).toBe(200);
+    expect(hFull.headers.get('X-Cache')).toBe('MISS');
+    expect(await hFull.text()).toBe('abcdefghij');
+
+    const hSlice2 = await runHono({ range: 'bytes=0-3' });
+    expect(hSlice2.status).toBe(206);
+    expect(await hSlice2.text()).toBe('abcd');
+  });
 });

@@ -185,7 +185,7 @@ export function defaultHttpKey(request: Request): string {
 }
 
 function defaultShouldCacheResponse(response: Response): boolean {
-  if (response.status < 200 || response.status >= 300) {
+  if (response.status < 200 || response.status >= 300 || response.status === 206) {
     return false;
   }
   const cacheControl = response.headers.get('cache-control');
@@ -493,7 +493,8 @@ export function withWebShield<Args extends unknown[]>(
 
   return async (request: Request, ...args: Args): Promise<Response> => {
     const method = request.method.toUpperCase();
-    if (!allowedMethods.has(method)) {
+    // Bypass coalescing and caching for Range requests so partial slices never collide with full GET entries.
+    if (!allowedMethods.has(method) || request.headers.has('range')) {
       return handler(request, ...args);
     }
 
@@ -532,7 +533,8 @@ export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
   return async (c: C, next: () => Promise<void>): Promise<void> => {
     const request = c.req.raw;
     const method = request.method.toUpperCase();
-    if (!allowedMethods.has(method)) {
+    // Bypass coalescing and caching for Range requests so partial slices never collide with full GET entries.
+    if (!allowedMethods.has(method) || request.headers.has('range')) {
       await next();
       return;
     }
