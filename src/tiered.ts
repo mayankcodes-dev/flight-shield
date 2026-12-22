@@ -101,7 +101,11 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
     const remainingStaleMs = l2Hit.staleExpiry - Date.now();
     const backfillPxMs = Math.min(remainingStaleMs, this.l1TtlCapMs);
     if (remainingStaleMs > 0 && backfillPxMs > 0) {
-      await this.l1.set(key, l2Hit, backfillPxMs);
+      try {
+        await this.l1.set(key, l2Hit, backfillPxMs);
+      } catch {
+        // A failed L1 backfill is a cache miss for the next read; it must not discard a valid L2 hit.
+      }
     }
 
     return l2Hit;

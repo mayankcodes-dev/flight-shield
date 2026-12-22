@@ -135,6 +135,24 @@ describe('TieredCacheAdapter', () => {
     expect(onL2Error.mock.calls.map((c) => c[1])).toEqual(['get', 'set', 'delete']);
   });
 
+  it('returns a healthy L2 hit when the L1 backfill set() throws', async () => {
+    const l1: CacheAdapter<string> = {
+      get() {
+        return undefined;
+      },
+      set() {
+        throw new RangeError('l1 backfill boom');
+      },
+      delete() {},
+    };
+    const l2 = new MemoryCacheAdapter<string>();
+    const env = makeEnvelope('from-l2', 1_000, 4_000);
+    await l2.set('k', env, 5_000);
+
+    const tiered = new TieredCacheAdapter({ l1, l2 });
+    await expect(tiered.get('k')).resolves.toEqual(env);
+  });
+
   it('handles async L1 adapters (hit and miss) and converts synchronous L1 throws to rejected Promises', async () => {
     const env = makeEnvelope('async-l1', 5_000, 5_000);
     const l2 = new MemoryCacheAdapter<string>();
