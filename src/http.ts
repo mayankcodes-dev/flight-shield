@@ -171,7 +171,8 @@ function canonicalizeUrl(rawUrl: string): string {
   ) {
     return rawUrl;
   }
-  const isAbsolute = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
+  // URL schemes are case-insensitive (RFC 3986 section 3.1).
+  const isAbsolute = /^https?:\/\//i.test(rawUrl);
   const trimmed = isAbsolute ? rawUrl : rawUrl.trimStart();
   const slashPrefix = !isAbsolute ? (trimmed.match(/^[/\\]{2,}/)?.[0] ?? '') : '';
   // Prevent WHATWG URL from parsing leading "//" (or "/\", "\\") in relative request
