@@ -43,6 +43,30 @@ describe('flight-shield/http unit tests', () => {
     expect(defaultHttpKey(keys)).toBe(defaultHttpKey(permuted));
   });
 
+  it('offers web() and hono() only for shields that store response snapshots', () => {
+    const domainHttp = createHttpShield(
+      new StampedeShield<{ id: number; name: string }>(new MemoryCacheAdapter()),
+      { ttlMs: 5_000 },
+    );
+    expect(domainHttp.express).toBeTypeOf('function');
+    expect(domainHttp.fastify).toBeTypeOf('function');
+
+    const assertWebIsUnavailable = () => {
+      // @ts-expect-error a domain payload cannot be served as an HTTP snapshot
+      domainHttp.web(async () => new Response());
+      // @ts-expect-error a domain payload cannot be served as an HTTP snapshot
+      domainHttp.hono();
+    };
+    expect(assertWebIsUnavailable).toBeTypeOf('function');
+
+    const snapshotHttp = createHttpShield(
+      new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter()),
+      { ttlMs: 5_000 },
+    );
+    expect(snapshotHttp.web).toBeTypeOf('function');
+    expect(snapshotHttp.hono).toBeTypeOf('function');
+  });
+
   it('withWebShield caches JSON snapshots, coalesces concurrent callers, clones fresh Responses, strips set-cookie, and detects waitUntil', async () => {
     const redisStore = new Map<string, string>();
     const redis = {

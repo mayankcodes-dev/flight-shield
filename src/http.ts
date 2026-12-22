@@ -729,15 +729,67 @@ export function withFastifyShield<
   };
 }
 
+type WebShieldHelper = <Args extends unknown[]>(
+  handler: (request: Request, ...args: Args) => Promise<Response> | Response,
+  options?: WebShieldOptions,
+) => (request: Request, ...args: Args) => Promise<Response>;
+
+type HonoShieldHelper = <C extends HonoContextLike = HonoContextLike>(
+  options?: WebShieldOptions,
+) => HonoMiddlewareLike<C>;
+
+type ExpressShieldHelper<T> = <
+  Req extends ExpressRequestLike = ExpressRequestLike,
+  Res extends ExpressResponseLike = ExpressResponseLike,
+>(
+  handler: (req: Req, signal: AbortSignal) => Promise<T> | T,
+  options?: ExpressShieldOptions<Req, T>,
+) => (req: Req, res: Res, next: ExpressNextLike) => Promise<void>;
+
+type FastifyShieldHelper<T> = <
+  Req extends FastifyRequestLike = FastifyRequestLike,
+  Reply extends FastifyReplyLike = FastifyReplyLike,
+>(
+  handler: (req: Req, signal: AbortSignal) => Promise<T> | T,
+  options?: FastifyShieldOptions<Req, T>,
+) => (req: Req, reply: Reply) => Promise<T>;
+
+/** Bindings returned when the shield stores HTTP response snapshots. */
+export interface SnapshotHttpShield<T extends CachedResponseSnapshot> {
+  shield: StampedeShield<T>;
+  web: WebShieldHelper;
+  hono: HonoShieldHelper;
+  express: ExpressShieldHelper<T>;
+  fastify: FastifyShieldHelper<T>;
+}
+
+/**
+ * Bindings returned for any other payload: `express` and `fastify` pass `T`
+ * through untouched, while `web` and `hono` need `CachedResponseSnapshot`.
+ */
+export interface DomainHttpShield<T> {
+  shield: StampedeShield<T>;
+  express: ExpressShieldHelper<T>;
+  fastify: FastifyShieldHelper<T>;
+}
+
 /**
  * Creates a reusable HTTP helper bound to a `StampedeShield` instance and
  * shared route defaults (`ttlMs`, `staleTtlMs`, `softTimeoutMs`, `onCacheError`,
  * `waitUntil`, `headerName`, `debugHeaders`, `methods`).
  *
- * Note: `web` and `hono` expect a `StampedeShield<CachedResponseSnapshot>`, while
- * `express` and `fastify` work with any domain payload `StampedeShield<T>`.
+ * `web` and `hono` are only offered when the shield stores
+ * `CachedResponseSnapshot`; `express` and `fastify` work with any payload.
  */
-export function createHttpShield<T = CachedResponseSnapshot>(
+export function createHttpShield<T extends CachedResponseSnapshot>(
+  shield: StampedeShield<T>,
+  defaults?: HttpShieldBaseOptions<T>,
+): SnapshotHttpShield<T>;
+export function createHttpShield<T>(
+  shield: StampedeShield<T>,
+  defaults?: HttpShieldBaseOptions<T>,
+): DomainHttpShield<T>;
+export function createHttpShield<T>(
   shield: StampedeShield<T>,
   defaults: HttpShieldBaseOptions<T> = {},
 ) {
