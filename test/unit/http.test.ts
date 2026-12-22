@@ -547,6 +547,22 @@ describe('flight-shield/http unit tests', () => {
     expect(JSON.parse(sent)).toEqual({ ok: true });
   });
 
+  it('regression #90: treats absolute URL schemes case-insensitively in defaultHttpKey()', () => {
+    // A real Request normalizes its URL, so use Request-like objects to keep the raw casing.
+    const key = (url: string) => defaultHttpKey({ method: 'GET', url } as Request);
+    const expected = 'GET:https://example.com/items?a=1&b=2';
+
+    expect(key('https://example.com/items?a=1&b=2')).toBe(expected);
+    expect(key('HTTPS://Example.COM/items?b=2&a=1')).toBe(expected);
+    expect(key('HtTpS://example.com/items?b=2&a=1')).toBe(expected);
+    expect(key('HTTP://Example.COM/items')).toBe('GET:http://example.com/items');
+
+    expect(key('HTTPS://a.example/items')).not.toBe(key('HTTPS://b.example/items'));
+    expect(key('HTTPS://a.example/items')).not.toBe(key('/items'));
+
+    expect(key('//example.com/items')).toBe('GET://example.com/items');
+  });
+
   it('regression #58: keeps protocol-relative request targets distinct from root and path cache keys', async () => {
     const expressShield = new StampedeShield<{ path: string }>(new MemoryCacheAdapter());
     const expressKeys: string[] = [];
