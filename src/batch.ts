@@ -133,7 +133,7 @@ export class BatchFlight<K, V> {
     // Pre-serialize all keys before mutating pending so a throwing keySerializer
     // rejects cleanly without leaving partial entries queued.
     const serializedKeys = keys.map((key) => this.keySerializer(key));
-    const entries = keys.map((key, index) => this.enqueue(key, serializedKeys[index]!));
+    const entries = this.enqueueAll(keys, serializedKeys);
     return Promise.all(
       entries.map((entry) =>
         entry.promise.then(
@@ -156,6 +156,52 @@ export class BatchFlight<K, V> {
       return existing;
     }
 
+    const entry = this.createEntry(key, serializedKey);
+    if (this.pending.size >= this.maxBatchSize) {
+      this.flush();
+    } else {
+      this.scheduleFlush();
+    }
+
+    return entry;
+  }
+
+  /**
+   * Queues every key of a single `loadMany` call in one pass.
+   *
+   * Keys already queued in the current window are reused. Keys dispatched by a
+   * `maxBatchSize` flush during this call stay reachable through `seen`, so a
+   * later duplicate resolves against its in-flight batch instead of opening a
+   * fresh one behind the `maxWindowMs` timer.
+   */
+  private enqueueAll(
+    keys: readonly K[],
+    serializedKeys: readonly string[],
+  ): PendingKey<K, V>[] {
+    const entries: PendingKey<K, V>[] = [];
+    const seen = new Map<string, PendingKey<K, V>>();
+
+    for (let index = 0; index < keys.length; index += 1) {
+      const serializedKey = serializedKeys[index]!;
+      let entry = this.pending.get(serializedKey) ?? seen.get(serializedKey);
+      if (entry === undefined) {
+        entry = this.createEntry(keys[index]!, serializedKey);
+        if (this.pending.size >= this.maxBatchSize) {
+          this.flush();
+        }
+      }
+      seen.set(serializedKey, entry);
+      entries.push(entry);
+    }
+
+    if (this.pending.size > 0) {
+      this.scheduleFlush();
+    }
+
+    return entries;
+  }
+
+  private createEntry(key: K, serializedKey: string): PendingKey<K, V> {
     let resolve!: (value: V) => void;
     let reject!: (reason?: unknown) => void;
     const promise = new Promise<V>((resolvePromise, rejectPromise) => {
@@ -171,12 +217,6 @@ export class BatchFlight<K, V> {
     };
 
     this.pending.set(serializedKey, entry);
-    if (this.pending.size >= this.maxBatchSize) {
-      this.flush();
-    } else {
-      this.scheduleFlush();
-    }
-
     return entry;
   }
 

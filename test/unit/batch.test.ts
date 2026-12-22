@@ -155,6 +155,58 @@ describe('BatchFlight', () => {
     await expect(batch.load(2)).rejects.toBe(notFound);
   });
 
+  it('dispatches a deduplicated loadMany as one batch when duplicates reach maxBatchSize', async () => {
+    const batches: number[][] = [];
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        batches.push([...keys]);
+        return keys.map((key) => `value:${key}`);
+      },
+      { maxBatchSize: 2, maxWindowMs: 50 },
+    );
+
+    const results = await batch.loadMany([1, 2, 1]);
+
+    expect(batches).toEqual([[1, 2]]);
+    expect(results).toEqual(['value:1', 'value:2', 'value:1']);
+  });
+
+  it('serves duplicates of a key flushed by maxBatchSize without arming a new window', async () => {
+    vi.useFakeTimers();
+    const batches: number[][] = [];
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        batches.push([...keys]);
+        return keys.map((key) => `value:${key}`);
+      },
+      { maxBatchSize: 3, maxWindowMs: 50 },
+    );
+
+    const results = batch.loadMany([1, 2, 3, 1]);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(batches).toEqual([[1, 2, 3]]);
+    // The trailing duplicate reuses the in-flight batch, so no window timer is armed.
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(results).resolves.toEqual(['value:1', 'value:2', 'value:3', 'value:1']);
+  });
+
+  it('still splits loadMany at maxBatchSize when more unique keys are queued than one batch', async () => {
+    const batches: number[][] = [];
+    const batch = new BatchFlight<number, string>(
+      async (keys) => {
+        batches.push([...keys]);
+        return keys.map((key) => `value:${key}`);
+      },
+      { maxBatchSize: 2, maxWindowMs: 50 },
+    );
+
+    const results = await batch.loadMany([1, 2, 3, 4, 1]);
+
+    expect(batches).toEqual([[1, 2], [3, 4]]);
+    expect(results).toEqual(['value:1', 'value:2', 'value:3', 'value:4', 'value:1']);
+  });
+
   it('rejects every key on array length mismatch or invalid return type', async () => {
     const mismatched = new BatchFlight<number, string>(async () => ['only-one'], { maxWindowMs: 1 });
     const res1 = await Promise.allSettled([mismatched.load(1), mismatched.load(2)]);
