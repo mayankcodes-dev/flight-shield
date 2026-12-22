@@ -391,6 +391,72 @@ describe('flight-shield/http unit tests', () => {
     expect(next).not.toHaveBeenCalled();
   });
 
+  it('regression #45: binds web and Hono handlers to the shared loader signal, not caller 1', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let releaseWeb!: () => void;
+    const webGate = new Promise<void>((resolve) => { releaseWeb = resolve; });
+    let webSignal: AbortSignal | undefined;
+    const web = withWebShield(
+      shield,
+      async (request) => {
+        webSignal = request.signal;
+        await webGate;
+        return Response.json({ via: 'web' });
+      },
+      { ttlMs: 5_000, beta: 0, key: 'loader-signal-web' },
+    );
+
+    const webCaller = new AbortController();
+    const webFirst = web(new Request('https://example.com/signal', { signal: webCaller.signal }));
+    const webSecond = web(new Request('https://example.com/signal'));
+    await expect.poll(() => webSignal).toBeDefined();
+    expect(webSignal).not.toBe(webCaller.signal);
+    webCaller.abort(new Error('caller 1 gone'));
+    await expect(webFirst).rejects.toThrow('caller 1 gone');
+    expect(webSignal?.aborted).toBe(false);
+    releaseWeb();
+    expect(await (await webSecond).json()).toEqual({ via: 'web' });
+
+    // Body-carrying requests keep their own stream: the handler still reads it.
+    const post = withWebShield(
+      shield,
+      async (request) => Response.json({ body: await request.text() }),
+      { methods: ['POST'], ttlMs: 5_000, beta: 0, key: 'loader-signal-post' },
+    );
+    const posted = await post(new Request('https://example.com/post', { method: 'POST', body: 'payload' }));
+    expect(await posted.json()).toEqual({ body: 'payload' });
+
+    const honoShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let releaseHono!: () => void;
+    const honoGate = new Promise<void>((resolve) => { releaseHono = resolve; });
+    let honoSignal: AbortSignal | undefined;
+    const middleware = withHonoShield(honoShield, { ttlMs: 5_000, beta: 0, key: 'loader-signal-hono' });
+    const honoNext = async (ctx: HonoContextLike) => {
+      honoSignal = ctx.req.raw.signal;
+      await honoGate;
+      ctx.res = Response.json({ via: 'hono' });
+    };
+    const honoCaller = new AbortController();
+    const request1 = new Request('https://hono.dev/signal', { signal: honoCaller.signal });
+    const ctx1: HonoContextLike = { req: { raw: request1 }, res: new Response('placeholder') };
+    const ctx2: HonoContextLike = {
+      req: { raw: new Request('https://hono.dev/signal') },
+      res: new Response('placeholder'),
+    };
+
+    const honoFirst = middleware(ctx1, () => honoNext(ctx1));
+    const honoSecond = middleware(ctx2, () => honoNext(ctx2));
+    await expect.poll(() => honoSignal).toBeDefined();
+    expect(honoSignal).not.toBe(honoCaller.signal);
+    honoCaller.abort(new Error('caller 1 gone'));
+    await expect(honoFirst).rejects.toThrow('caller 1 gone');
+    expect(honoSignal?.aborted).toBe(false);
+    releaseHono();
+    await honoSecond;
+    expect(ctx1.req.raw).toBe(request1);
+    expect(await ctx2.res.json()).toEqual({ via: 'hono' });
+  });
+
   it('regression #29: skips caching Vary: Authorization/Cookie/* responses, guards Hono unchanged c.res, and handles malformed URLs', async () => {
     const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
     let calls = 0;

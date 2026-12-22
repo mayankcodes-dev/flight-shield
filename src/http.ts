@@ -352,6 +352,12 @@ function detectWaitUntil(args: readonly unknown[]): ((promise: Promise<unknown>)
   return undefined;
 }
 
+function requestWithSignal(request: Request, signal: AbortSignal): Request {
+  // Rebuilding a request with a body consumes the original stream, so only
+  // bodyless requests (GET/HEAD and bodyless custom methods) are re-bound.
+  return request.body === null ? new Request(request, { signal }) : request;
+}
+
 function resolveWebShieldOptions(
   request: Request,
   options: WebShieldOptions,
@@ -491,8 +497,8 @@ export function withWebShield<Args extends unknown[]>(
 
     const result = await shield.getOrSetWithMeta(
       key,
-      async () => {
-        const response = await handler(request, ...args);
+      async (loaderSignal) => {
+        const response = await handler(requestWithSignal(request, loaderSignal), ...args);
         return captureResponseSnapshot(response, method, options);
       },
       resolveWebShieldOptions(request, options, args),
@@ -542,9 +548,18 @@ export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
     let returnedResponse: Response | undefined;
     const result = await shield.getOrSetWithMeta(
       key,
-      async () => {
+      async (loaderSignal) => {
         const priorRes = c.res;
-        await next();
+        const previousRequest = c.req.raw;
+        const sharedRequest = requestWithSignal(previousRequest, loaderSignal);
+        if (sharedRequest !== previousRequest) {
+          c.req.raw = sharedRequest;
+        }
+        try {
+          await next();
+        } finally {
+          c.req.raw = previousRequest;
+        }
         const producedRes = c.res;
         const snapshot = await captureResponseSnapshot(producedRes, method, options);
         // Never cache untouched placeholder responses or a stale response written

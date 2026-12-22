@@ -9,6 +9,8 @@ import {
   createHttpShield,
   withExpressShield,
   withFastifyShield,
+  withWebShield,
+  type CachedResponseSnapshot,
   type FastifyReplyLike,
 } from '../../src/http.js';
 
@@ -253,6 +255,69 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
       expect(await bypass.json()).toEqual({ adapter, call: 2 });
     },
   );
+
+  it('does not abort the shared web handler when the first caller disconnects', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let loaderSignal: AbortSignal | undefined;
+    let callerAbortObserved = false;
+
+    const handler = withWebShield(
+      shield,
+      async (request) => {
+        loaderSignal = request.signal;
+        await gate;
+        return Response.json({ ok: true });
+      },
+      { ttlMs: 5_000, key: 'web-disconnect' },
+    );
+
+    const server = createServer((req, res) => {
+      const caller = new AbortController();
+      req.once('close', () => {
+        if (!res.writableEnded) {
+          callerAbortObserved = true;
+          caller.abort(new Error('client gone'));
+        }
+      });
+      const request = new Request(`http://127.0.0.1${req.url ?? '/'}`, {
+        method: req.method,
+        signal: caller.signal,
+      });
+      handler(request).then(
+        async (response) => {
+          res.statusCode = response.status;
+          response.headers.forEach((value, name) => res.setHeader(name, value));
+          res.end(await response.text());
+        },
+        (error: unknown) => {
+          if (!res.writableEnded) {
+            res.statusCode = 500;
+            res.end(String(error));
+          }
+        },
+      );
+    });
+
+    const baseUrl = await listen(server);
+    const ac = new AbortController();
+    const doomed = fetch(`${baseUrl}/slow`, { signal: ac.signal });
+    const survivor = fetch(`${baseUrl}/slow`);
+
+    try {
+      await expect.poll(() => shield.getStats().misses, { timeout: 5_000 }).toBe(2);
+      ac.abort();
+      await expect(doomed).rejects.toMatchObject({ name: 'AbortError' });
+      await expect.poll(() => callerAbortObserved, { timeout: 5_000 }).toBe(true);
+      expect(loaderSignal?.aborted).toBe(false);
+    } finally {
+      release();
+    }
+    const res = await survivor;
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+  });
 
   it('rejects the Fastify caller with AbortError when its socket closes before the reply', async () => {
     let release!: () => void;
