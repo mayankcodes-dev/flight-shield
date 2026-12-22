@@ -444,4 +444,96 @@ describe('flight-shield/http unit tests', () => {
     expect(next).not.toHaveBeenCalled();
     expect(JSON.parse(sent)).toEqual({ ok: true });
   });
+
+  it('regression #58: keeps protocol-relative request targets distinct from root and path cache keys', async () => {
+    const expressShield = new StampedeShield<{ path: string }>(new MemoryCacheAdapter());
+    const expressKeys: string[] = [];
+    const origExpress = expressShield.getOrSetWithMeta.bind(expressShield);
+    expressShield.getOrSetWithMeta = (key, ...rest) => {
+      expressKeys.push(key);
+      return origExpress(key, ...rest);
+    };
+
+    const expressHandler = withExpressShield(
+      expressShield,
+      async (req) => ({ path: req.originalUrl ?? req.url ?? '/' }),
+      { ttlMs: 10_000, beta: 0 },
+    );
+    const runExpress = async (url: string) => {
+      const headers: Record<string, string> = {};
+      let body = '';
+      await expressHandler(
+        { method: 'GET', originalUrl: url, url, headers: {} },
+        { setHeader(k, v) { headers[k] = v; }, end(chunk) { body = chunk ?? ''; } },
+        () => {},
+      );
+      return { headers, body: JSON.parse(body) as { path: string } };
+    };
+
+    const root = await runExpress('/');
+    const doubleSlashAdmin = await runExpress('//admin');
+    const admin = await runExpress('/admin?a=1&b=2');
+    const evilAdmin = await runExpress('//evil.com/admin?b=2&a=1');
+    const evilAdminSorted = await runExpress('//evil.com/admin?a=1&b=2');
+    const tripleSlash = await runExpress('///admin');
+    const slashBackslash = await runExpress('/\\evil.com/admin');
+
+    expect(root.body).toEqual({ path: '/' });
+    expect(doubleSlashAdmin.body).toEqual({ path: '//admin' });
+    expect(doubleSlashAdmin.headers['X-Cache']).toBe('MISS');
+    expect(admin.body).toEqual({ path: '/admin?a=1&b=2' });
+    expect(evilAdmin.body).toEqual({ path: '//evil.com/admin?b=2&a=1' });
+    expect(evilAdmin.headers['X-Cache']).toBe('MISS');
+    expect(evilAdminSorted.headers['X-Cache']).toBe('FRESH');
+    expect(tripleSlash.body).toEqual({ path: '///admin' });
+    expect(tripleSlash.headers['X-Cache']).toBe('MISS');
+    expect(slashBackslash.body).toEqual({ path: '/\\evil.com/admin' });
+    expect(slashBackslash.headers['X-Cache']).toBe('MISS');
+
+    expect(expressKeys).toEqual([
+      'GET:/',
+      'GET://admin',
+      'GET:/admin?a=1&b=2',
+      'GET://evil.com/admin?a=1&b=2',
+      'GET://evil.com/admin?a=1&b=2',
+      'GET:///admin',
+      'GET:/\\evil.com/admin',
+    ]);
+
+    const fastifyShield = new StampedeShield<{ path: string }>(new MemoryCacheAdapter());
+    const fastifyKeys: string[] = [];
+    const origFastify = fastifyShield.getOrSetWithMeta.bind(fastifyShield);
+    fastifyShield.getOrSetWithMeta = (key, ...rest) => {
+      fastifyKeys.push(key);
+      return origFastify(key, ...rest);
+    };
+
+    const fastifyHandler = withFastifyShield(
+      fastifyShield,
+      async (req) => ({ path: req.url ?? req.raw?.url ?? '/' }),
+      { ttlMs: 10_000, beta: 0 },
+    );
+    const runFastify = async (url: string) => {
+      const headers: Record<string, string> = {};
+      const body = await fastifyHandler(
+        { method: 'GET', url, headers: {} },
+        { header(k, v) { headers[k] = v; } },
+      );
+      return { headers, body };
+    };
+
+    const fRoot = await runFastify('/');
+    const fDoubleSlash = await runFastify('//admin');
+    const fEvil = await runFastify('//evil.com/admin?b=2&a=1');
+    expect(fRoot.body).toEqual({ path: '/' });
+    expect(fDoubleSlash.body).toEqual({ path: '//admin' });
+    expect(fDoubleSlash.headers['X-Cache']).toBe('MISS');
+    expect(fEvil.body).toEqual({ path: '//evil.com/admin?b=2&a=1' });
+    expect(fEvil.headers['X-Cache']).toBe('MISS');
+    expect(fastifyKeys).toEqual([
+      'GET:/',
+      'GET://admin',
+      'GET://evil.com/admin?a=1&b=2',
+    ]);
+  });
 });

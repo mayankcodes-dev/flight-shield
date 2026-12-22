@@ -152,9 +152,15 @@ function normalizeMethods(methods?: readonly string[]): Set<string> {
 }
 
 function canonicalizeUrl(rawUrl: string): string {
+  const isAbsolute = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
+  const trimmed = isAbsolute ? rawUrl : rawUrl.trimStart();
+  const slashPrefix = !isAbsolute ? (trimmed.match(/^[/\\]{2,}/)?.[0] ?? '') : '';
+  // Prevent WHATWG URL from parsing leading "//" (or "/\", "\\") in relative request
+  // targets as a protocol-relative authority host, then restore the exact leading prefix.
+  const parseInput = slashPrefix.length > 0 ? `/${trimmed.slice(slashPrefix.length)}` : rawUrl;
   let url: URL;
   try {
-    url = new URL(rawUrl, 'http://localhost');
+    url = new URL(parseInput, 'http://localhost');
   } catch {
     return rawUrl;
   }
@@ -162,9 +168,11 @@ function canonicalizeUrl(rawUrl: string): string {
     a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]),
   );
   const query = new URLSearchParams(sorted).toString();
-  const base = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+  const base = isAbsolute
     ? `${url.origin}${url.pathname}`
-    : url.pathname;
+    : slashPrefix.length > 0
+      ? `${slashPrefix}${url.pathname.slice(1)}`
+      : url.pathname;
   return query.length > 0 ? `${base}?${query}` : base;
 }
 
