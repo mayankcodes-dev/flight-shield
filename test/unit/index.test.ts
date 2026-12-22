@@ -57,7 +57,7 @@ describe('public index barrel', () => {
     expectTypeOf<MemoryCacheAdapterOptions<string>>().toExtend<{ maxEntries?: number | undefined; maxBytes?: number | undefined }>();
     expectTypeOf<TieredCacheAdapterOptions<string>>().toExtend<{ l1: CacheAdapter<string>; l2: CacheAdapter<string> }>();
     expectTypeOf<BatchOptions<number>>().toExtend<{ maxBatchSize?: number | undefined }>();
-    expectTypeOf<RedisAdapterOptions<string>>().toExtend<{ prefix?: string }>();
+    expectTypeOf<RedisAdapterOptions<string>>().toExtend<{ prefix?: string | undefined }>();
     expectTypeOf<CacheAdapter<string>>().toBeObject();
     expectTypeOf<NodeRedisClientLike>().toExtend<RedisClientLike>();
     expectTypeOf<IORedisClientLike>().toExtend<RedisClientLike>();

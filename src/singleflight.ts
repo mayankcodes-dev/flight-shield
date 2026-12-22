@@ -170,7 +170,7 @@ export class SingleFlight {
    */
   wrap<Args extends unknown[], T>(
     fn: (...args: Args) => Promise<T>,
-    options?: FlightOptions<T> & { keyFn?: (...args: Args) => string },
+    options?: FlightOptions<T> & { keyFn?: ((...args: Args) => string) | undefined },
   ): (...args: Args) => Promise<T> {
     const { keyFn, ...flightOptions } = options ?? {};
     const self = this;

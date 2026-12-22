@@ -5,7 +5,7 @@ import type { CacheAdapter, ShieldEnvelope } from './shield.js';
  */
 export interface NodeRedisClientLike {
   get(key: string): Promise<string | null>;
-  set(key: string, value: string, options?: { PX?: number }): Promise<unknown>;
+  set(key: string, value: string, options?: { PX?: number | undefined }): Promise<unknown>;
   del(key: string): Promise<unknown>;
 }
 
@@ -13,7 +13,7 @@ export interface NodeRedisClientLike {
  * Minimal structural contract matching `ioredis` v5+ clients and clusters.
  */
 export interface IORedisClientLike {
-  status?: string;
+  status?: string | undefined;
   get(key: string): Promise<string | null>;
   set(key: string, value: string, pxToken: 'PX', pxMs: number): Promise<unknown>;
   del(key: string): Promise<unknown>;
@@ -24,7 +24,7 @@ export interface IORedisClientLike {
  */
 export interface UpstashRedisClientLike {
   get<TData = unknown>(key: string): Promise<TData | null>;
-  set(key: string, value: unknown, options?: { px?: number }): Promise<unknown>;
+  set(key: string, value: unknown, options?: { px?: number | undefined }): Promise<unknown>;
   del(...keys: string[]): Promise<unknown>;
 }
 
@@ -37,18 +37,18 @@ export type RedisClientLike =
 /** Configuration options for `createRedisAdapter`. */
 export interface RedisAdapterOptions<T> {
   /** Optional prefix prepended to every cache key (e.g. `'app:v1:'`). */
-  prefix?: string;
+  prefix?: string | undefined;
   /**
    * Command dialect used for `set(..., pxMs)`.
    * `'auto'` detects `ioredis` when `typeof client.status === 'string'` and otherwise uses `node-redis`.
    * Always pass `mode: 'upstash'` explicitly for `@upstash/redis` REST clients.
    * @default 'auto'
    */
-  mode?: 'auto' | 'node-redis' | 'ioredis' | 'upstash';
+  mode?: 'auto' | 'node-redis' | 'ioredis' | 'upstash' | undefined;
   /** Custom envelope serializer. @default JSON.stringify */
-  serialize?: (envelope: ShieldEnvelope<T>) => string;
+  serialize?: ((envelope: ShieldEnvelope<T>) => string) | undefined;
   /** Custom envelope deserializer. @default JSON.parse */
-  deserialize?: (raw: string) => ShieldEnvelope<T>;
+  deserialize?: ((raw: string) => ShieldEnvelope<T>) | undefined;
 }
 
 function resolveMode(

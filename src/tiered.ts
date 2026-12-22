@@ -15,30 +15,28 @@ export interface TieredCacheAdapterOptions<T> {
    * In multi-instance deployments, sibling pods keep their L1 copy up to `l1TtlCapMs` after another pod calls `softPurge()`.
    * Set to `0` to disable L1 storage temporarily.
    */
-  l1TtlCapMs?: number;
+  l1TtlCapMs?: number | undefined;
   /**
    * Optional hook invoked when `l2.get`, `l2.set`, or `l2.delete` throws or rejects,
    * allowing graceful L1-only operation during external store outages.
    */
-  onL2Error?: (
-    error: unknown,
-    operation: CacheOperation,
-    key: string,
-  ) => void | Promise<void>;
+  onL2Error?:
+    | ((error: unknown, operation: CacheOperation, key: string) => void | Promise<void>)
+    | undefined;
   /**
    * Optional fail-fast circuit breaker for L2 outages (inspired by Dean & Barroso,
    * "The Tail at Scale", CACM 2013). After `failureThreshold` consecutive L2
    * errors, L2 calls are skipped for `cooldownMs` before a single half-open probe.
    */
-  circuitBreaker?: TieredCircuitBreakerOptions;
+  circuitBreaker?: TieredCircuitBreakerOptions | undefined;
 }
 
 /** Configuration for the optional fail-fast L2 circuit breaker on `TieredCacheAdapter`. */
 export interface TieredCircuitBreakerOptions {
   /** Consecutive L2 failures required to open the circuit. @default 3 */
-  failureThreshold?: number;
+  failureThreshold?: number | undefined;
   /** Milliseconds to fail fast to L1-only before sending a half-open L2 probe. @default 5_000 */
-  cooldownMs?: number;
+  cooldownMs?: number | undefined;
 }
 
 function isThenable<T>(value: unknown): value is PromiseLike<T> {

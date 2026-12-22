@@ -85,13 +85,15 @@ export interface ExpressShieldOptions<Req extends ExpressRequestLike, T>
 export interface FastifyRequestLike {
   method?: string | undefined;
   url?: string | undefined;
-  raw?: {
-    url?: string | undefined;
-    headers?: Record<string, string | string[] | undefined> | undefined;
-    on?(event: 'close', listener: () => void): unknown;
-    off?(event: 'close', listener: () => void): unknown;
-    removeListener?(event: 'close', listener: () => void): unknown;
-  };
+  raw?:
+    | {
+        url?: string | undefined;
+        headers?: Record<string, string | string[] | undefined> | undefined;
+        on?(event: 'close', listener: () => void): unknown;
+        off?(event: 'close', listener: () => void): unknown;
+        removeListener?(event: 'close', listener: () => void): unknown;
+      }
+    | undefined;
   headers?: Record<string, string | string[] | undefined> | undefined;
   signal?: AbortSignal | undefined;
 }
@@ -99,12 +101,14 @@ export interface FastifyRequestLike {
 /** Minimal structural type for Fastify replies (zero dependency on `fastify`). */
 export interface FastifyReplyLike {
   header(name: string, value: string): unknown;
-  raw?: {
-    writableEnded?: boolean | undefined;
-    on?(event: 'close' | 'finish', listener: () => void): unknown;
-    off?(event: 'close' | 'finish', listener: () => void): unknown;
-    removeListener?(event: 'close' | 'finish', listener: () => void): unknown;
-  };
+  raw?:
+    | {
+        writableEnded?: boolean | undefined;
+        on?(event: 'close' | 'finish', listener: () => void): unknown;
+        off?(event: 'close' | 'finish', listener: () => void): unknown;
+        removeListener?(event: 'close' | 'finish', listener: () => void): unknown;
+      }
+    | undefined;
 }
 
 /** Options for `withFastifyShield`. */
