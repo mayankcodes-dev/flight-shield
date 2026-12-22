@@ -149,5 +149,18 @@ describe('serializeKey', () => {
     expect(serializeKey(new Uint8Array([1, 2]).buffer)).toBe(
       serializeKey(new Uint8Array([1, 2]).buffer),
     );
+
+    // Duplicate keys in URLSearchParams sort by value, and identical sortKeys in Map hit tie branch (0)
+    expect(serializeKey(new URLSearchParams('a=2&a=1'))).toBe(
+      serializeKey(new URLSearchParams('a=1&a=2')),
+    );
+    expect(
+      serializeKey(
+        new Map([
+          [{ x: 1 }, 'v'],
+          [{ x: 1 }, 'v'],
+        ]),
+      ),
+    ).toContain('map:{');
   });
 });

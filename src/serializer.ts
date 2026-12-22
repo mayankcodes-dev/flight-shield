@@ -56,6 +56,7 @@ function serialize(value: unknown, context: SerializerContext): string {
       return serializeObject(value, context, `function:${quote(value.name)}`);
     case 'object':
       return serializeObject(value, context);
+    /* v8 ignore next 2 -- exhaustive typeof union */
     default:
       return `unknown:${String(value)}`;
   }

@@ -65,6 +65,7 @@ export function raceWithAbort<T>(
     signal.addEventListener('abort', onAbort, { once: true });
     if (signal.aborted) {
       onAbort();
+      operation.catch(() => {});
       return;
     }
 

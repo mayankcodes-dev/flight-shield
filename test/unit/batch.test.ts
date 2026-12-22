@@ -368,4 +368,57 @@ describe('BatchFlight', () => {
     await expect(afterClear).resolves.toBe('val:3');
     expect(batches).toEqual([[1, 2], [3]]);
   });
+
+  it('covers non-object batch responses, synchronous abort before dispatch, and fallback abort reason', async () => {
+    // null / primitive response triggers isReadonlyMap false branch cleanly
+    const nullBatch = new BatchFlight<number, string>(
+      async () => null as unknown as string[],
+      { maxWindowMs: 0 },
+    );
+    await expect(nullBatch.load(1)).rejects.toThrow('Batch loader must return an array or Map');
+
+    // Sync timeout abort before microtask invokes batchFn skips batchFn and falls back when signal.reason is undefined
+    const origSetTimeout = globalThis.setTimeout;
+    let invoked = false;
+    const fakeController = {
+      signal: {
+        aborted: false,
+        reason: undefined as unknown,
+        listeners: [] as Array<() => void>,
+        addEventListener(_ev: string, fn: () => void) {
+          this.listeners.push(fn);
+        },
+        removeEventListener(_ev: string, fn: () => void) {
+          this.listeners = this.listeners.filter((l) => l !== fn);
+        },
+      },
+      abort() {
+        this.signal.aborted = true;
+        for (const fn of [...this.signal.listeners]) fn();
+      },
+    };
+    const acSpy = vi.spyOn(globalThis, 'AbortController').mockImplementation(
+      function () {
+        return fakeController as unknown as AbortController;
+      },
+    );
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      if (ms === 0) {
+        fn();
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      }
+      return origSetTimeout(fn, ms);
+    }) as typeof setTimeout);
+
+    const abortedBatch = new BatchFlight<number, string>(
+      async () => {
+        invoked = true;
+        return ['never'];
+      },
+      { maxBatchSize: 1, timeoutMs: 0 },
+    );
+    await expect(abortedBatch.load(1)).rejects.toThrow('Batch operation aborted');
+    expect(invoked).toBe(false);
+    acSpy.mockRestore();
+  });
 });

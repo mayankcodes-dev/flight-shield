@@ -396,4 +396,43 @@ describe('SingleFlight', () => {
     await expect(activePromise).resolves.toBe('done');
     expect(sf.inFlightCount).toBe(0);
   });
+
+  it('handles AbortSignal stubs with undefined reason and immediate post-listener abort cleanly', async () => {
+    const sf = new SingleFlight();
+    const callerSignal = {
+      aborted: true,
+      reason: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as AbortSignal;
+    await expect(sf.do('caller-no-reason', async () => 'x', { signal: callerSignal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    const listeners: Array<() => void> = [];
+    const fakeController = {
+      signal: {
+        aborted: false,
+        reason: undefined as unknown,
+        addEventListener(_ev: string, fn: () => void) {
+          listeners.push(fn);
+          // Simulate signal aborting synchronously during listener registration
+          fakeController.signal.aborted = true;
+        },
+        removeEventListener() {},
+      },
+      abort() {
+        fakeController.signal.aborted = true;
+        for (const fn of [...listeners]) fn();
+      },
+    };
+    vi.spyOn(globalThis, 'AbortController').mockImplementationOnce(
+      function () {
+        return fakeController as unknown as AbortController;
+      },
+    );
+
+    await expect(sf.do('entry-sync-abort', async () => 'never')).rejects.toThrow('The flight was aborted');
+    expect(sf.inFlightCount).toBe(0);
+  });
 });
