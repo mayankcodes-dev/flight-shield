@@ -260,6 +260,19 @@ function utf8ByteLength(text: string): number {
   return bytes;
 }
 
+function estimateOwnProperties(value: object, seen: WeakSet<object>): number {
+  let total = 0;
+  for (const key of Object.keys(value)) {
+    total += utf8ByteLength(key);
+    try {
+      total += estimateValueBytes((value as Record<string, unknown>)[key], seen);
+    } catch {
+      // A throwing getter still costs its key, but its value cannot be measured.
+    }
+  }
+  return total;
+}
+
 function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet()): number {
   if (value === null || value === undefined) {
     return 0;
@@ -278,17 +291,36 @@ function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet(
     case 'function':
       return utf8ByteLength(value.name);
     case 'object': {
+      // Circular and shared references are counted once; recursing again would
+      // overstate the budget without telling the caller anything new.
+      if (seen.has(value)) {
+        return 0;
+      }
+      seen.add(value);
+
       if (value instanceof ArrayBuffer) {
         return value.byteLength;
       }
       if (ArrayBuffer.isView(value)) {
         return value.byteLength;
       }
-      if (value instanceof Map) {
-        if (seen.has(value)) {
-          return 0;
+      if (value instanceof Date) {
+        return 8;
+      }
+      if (value instanceof RegExp) {
+        return utf8ByteLength(value.source) + utf8ByteLength(value.flags);
+      }
+      if (value instanceof Error) {
+        let total = utf8ByteLength(value.name) + utf8ByteLength(value.message);
+        if (typeof value.stack === 'string') {
+          total += utf8ByteLength(value.stack);
         }
-        seen.add(value);
+        if ('cause' in value) {
+          total += estimateValueBytes(value.cause, seen);
+        }
+        return total + estimateOwnProperties(value, seen);
+      }
+      if (value instanceof Map) {
         let total = 0;
         for (const [k, v] of value.entries()) {
           total += estimateValueBytes(k, seen) + estimateValueBytes(v, seen);
@@ -296,22 +328,21 @@ function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet(
         return total;
       }
       if (value instanceof Set) {
-        if (seen.has(value)) {
-          return 0;
-        }
-        seen.add(value);
         let total = 0;
         for (const item of value.values()) {
           total += estimateValueBytes(item, seen);
         }
         return total;
       }
-      try {
-        const serialized = JSON.stringify(value);
-        return serialized === undefined ? 0 : utf8ByteLength(serialized);
-      } catch {
-        return utf8ByteLength(String(value));
+      if (Array.isArray(value)) {
+        let total = 0;
+        for (const item of value) {
+          total += estimateValueBytes(item, seen);
+        }
+        return total;
       }
+
+      return estimateOwnProperties(value, seen);
     }
     default:
       return 0;

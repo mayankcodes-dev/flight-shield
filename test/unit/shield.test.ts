@@ -237,6 +237,62 @@ describe('MemoryCacheAdapter', () => {
     expect(colCache.get('ok-map')).toBeDefined();
     expect(colCache.byteSize).toBeGreaterThanOrEqual(12);
   });
+
+  it('regression #43: measures BigInt, circular, Error and class payloads instead of String(value)', () => {
+    const mkEnv = <T,>(value: T) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + 5_000,
+      staleExpiry: Date.now() + 10_000,
+    });
+    const big = 'x'.repeat(50_000);
+    const cache = new MemoryCacheAdapter<unknown>({ maxBytes: 200 });
+
+    cache.set('bigint', mkEnv({ id: 1n, data: big }), 5_000);
+    expect(cache.get('bigint')).toBeUndefined();
+
+    const circular: Record<string, unknown> = { data: big };
+    circular.self = circular;
+    cache.set('circular', mkEnv(circular), 5_000);
+    expect(cache.get('circular')).toBeUndefined();
+
+    cache.set('error', mkEnv(new Error(big)), 5_000);
+    expect(cache.get('error')).toBeUndefined();
+
+    class Payload {
+      constructor(
+        readonly id: bigint,
+        readonly note: string,
+      ) {}
+    }
+    cache.set('class', mkEnv(new Payload(1n, big)), 5_000);
+    expect(cache.get('class')).toBeUndefined();
+    expect(cache.byteSize).toBe(0);
+
+    // Shared references are counted once, and a small value JSON.stringify
+    // cannot serialize is still accepted.
+    const shared = { id: 1n, label: 'small' };
+    cache.set('shared', mkEnv({ left: shared, right: shared }), 5_000);
+    expect(cache.get('shared')).toBeDefined();
+    expect(cache.byteSize).toBeGreaterThan(0);
+
+    // Built-ins with state in internal slots still get a real measurement.
+    const wide = new MemoryCacheAdapter<unknown>({ maxBytes: 10_000 });
+    wide.set(
+      'builtins',
+      mkEnv({
+        date: new Date(0),
+        regexp: /abc/gi,
+        err: new Error('boom'),
+        map: new Map([['a', 1]]),
+        set: new Set([1]),
+        view: new Uint8Array([1, 2, 3]),
+      }),
+      5_000,
+    );
+    expect(wide.get('builtins')).toBeDefined();
+    expect(wide.byteSize).toBeGreaterThan(20);
+  });
 });
 
 describe('StampedeShield', () => {
