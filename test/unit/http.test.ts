@@ -725,4 +725,115 @@ describe('flight-shield/http unit tests', () => {
     expect(hSlice2.status).toBe(206);
     expect(await hSlice2.text()).toBe('abcd');
   });
+
+  it('regression #89: preserves Content-Length on HEAD responses across MISS, FRESH, and STALE while stripping it for GET', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      // 1. withWebShield HEAD preserves Content-Length across MISS, FRESH, and STALE
+      const webShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+      let webCalls = 0;
+      const webHandler = withWebShield(
+        webShield,
+        async () => {
+          webCalls += 1;
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'content-length': '4096',
+              'content-type': 'application/octet-stream',
+              'content-encoding': 'gzip',
+              'transfer-encoding': 'chunked',
+            },
+          });
+        },
+        { ttlMs: 1_000, staleTtlMs: 5_000, beta: 0 },
+      );
+
+      const webMiss = await webHandler(new Request('https://example.com/file.bin', { method: 'HEAD' }));
+      expect(webMiss.headers.get('x-cache')).toBe('MISS');
+      expect(webMiss.headers.get('content-length')).toBe('4096');
+      expect(webMiss.headers.get('content-encoding')).toBeNull();
+      expect(webMiss.headers.get('transfer-encoding')).toBeNull();
+
+      const webFresh = await webHandler(new Request('https://example.com/file.bin', { method: 'HEAD' }));
+      expect(webFresh.headers.get('x-cache')).toBe('FRESH');
+      expect(webFresh.headers.get('content-length')).toBe('4096');
+      expect(webFresh.headers.get('content-encoding')).toBeNull();
+      expect(webFresh.headers.get('transfer-encoding')).toBeNull();
+
+      // Advance past ttlMs (1_000ms) into staleTtlMs window (1_500ms) -> STALE
+      vi.advanceTimersByTime(1_500);
+      const webStale = await webHandler(new Request('https://example.com/file.bin', { method: 'HEAD' }));
+      expect(webStale.headers.get('x-cache')).toBe('STALE');
+      expect(webStale.headers.get('content-length')).toBe('4096');
+      expect(webCalls).toBeGreaterThanOrEqual(1);
+
+      // 2. withHonoShield HEAD preserves Content-Length across MISS, FRESH, and STALE
+      const honoShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+      const honoMw = withHonoShield(honoShield, { ttlMs: 1_000, staleTtlMs: 5_000, beta: 0 });
+      const runHonoHead = async () => {
+        const ctx: HonoContextLike = {
+          req: { raw: new Request('https://hono.dev/file.bin', { method: 'HEAD' }) },
+          res: new Response(),
+        };
+        await honoMw(ctx, async () => {
+          ctx.res = new Response(null, {
+            status: 200,
+            headers: {
+              'content-length': '8192',
+              'content-type': 'application/octet-stream',
+              'content-encoding': 'br',
+            },
+          });
+        });
+        return ctx.res;
+      };
+
+      const honoMiss = await runHonoHead();
+      expect(honoMiss.headers.get('x-cache')).toBe('MISS');
+      expect(honoMiss.headers.get('content-length')).toBe('8192');
+      expect(honoMiss.headers.get('content-encoding')).toBeNull();
+
+      const honoFresh = await runHonoHead();
+      expect(honoFresh.headers.get('x-cache')).toBe('FRESH');
+      expect(honoFresh.headers.get('content-length')).toBe('8192');
+
+      vi.advanceTimersByTime(1_500);
+      const honoStale = await runHonoHead();
+      expect(honoStale.headers.get('x-cache')).toBe('STALE');
+      expect(honoStale.headers.get('content-length')).toBe('8192');
+
+      // 3. Non-HEAD (GET) responses still strip content-encoding, content-length, and transfer-encoding
+      const getHandler = withWebShield(
+        webShield,
+        async () =>
+          new Response('hello world', {
+            status: 200,
+            headers: {
+              'content-type': 'text/plain',
+              'content-length': '999',
+              'content-encoding': 'gzip',
+              'transfer-encoding': 'chunked',
+            },
+          }),
+        { ttlMs: 5_000, beta: 0 },
+      );
+
+      const getMiss = await getHandler(new Request('https://example.com/get-file'));
+      expect(getMiss.headers.get('x-cache')).toBe('MISS');
+      expect(getMiss.headers.get('content-length')).toBeNull();
+      expect(getMiss.headers.get('content-encoding')).toBeNull();
+      expect(getMiss.headers.get('transfer-encoding')).toBeNull();
+
+      const getFresh = await getHandler(new Request('https://example.com/get-file'));
+      expect(getFresh.headers.get('x-cache')).toBe('FRESH');
+      expect(getFresh.headers.get('content-length')).toBeNull();
+      expect(getFresh.headers.get('content-encoding')).toBeNull();
+      expect(getFresh.headers.get('transfer-encoding')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -267,20 +267,23 @@ async function captureResponseSnapshot(
   requestMethod: string,
   options: WebShieldOptions,
 ): Promise<CachedResponseSnapshot> {
+  const isHeadRequest = requestMethod.toUpperCase() === 'HEAD';
   const stripSet = new Set(
     (options.stripHeaders ?? DEFAULT_STRIP_HEADERS).map((h) => h.toLowerCase()),
   );
   const headers: Array<[string, string]> = [];
   response.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (stripSet.has(lower) || ALWAYS_STRIP_ON_SNAPSHOT.has(lower)) {
+    // Preserve Content-Length on HEAD responses since they carry no body and callers rely on it for metadata.
+    const alwaysStrip =
+      ALWAYS_STRIP_ON_SNAPSHOT.has(lower) && !(isHeadRequest && lower === 'content-length');
+    if (stripSet.has(lower) || alwaysStrip) {
       return;
     }
     headers.push([name, value]);
   });
 
-  const isNullBody =
-    NULL_BODY_STATUSES.has(response.status) || requestMethod.toUpperCase() === 'HEAD';
+  const isNullBody = NULL_BODY_STATUSES.has(response.status) || isHeadRequest;
 
   let body = '';
   let encoding: 'utf8' | 'base64' = 'utf8';
