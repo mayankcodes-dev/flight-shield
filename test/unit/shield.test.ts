@@ -237,59 +237,6 @@ describe('MemoryCacheAdapter', () => {
     expect(colCache.get('ok-map')).toBeDefined();
     expect(colCache.byteSize).toBeGreaterThanOrEqual(12);
   });
-
-  it('estimates bytes for Date, RegExp, arrays, hostile getters, and handles sync cache.get() throws', async () => {
-    const cache = new MemoryCacheAdapter<unknown>({ maxEntries: 50 });
-    const mkEnv = (value: unknown) => ({
-      value,
-      deltaMs: 1,
-      expiry: Date.now() + 5_000,
-      staleExpiry: Date.now() + 10_000,
-    });
-    const hostile: Record<string, unknown> = { ok: 'yes' };
-    Object.defineProperty(hostile, 'bad', {
-      enumerable: true,
-      get() {
-        throw new Error('hostile getter');
-      },
-    });
-    cache.set('d', mkEnv(new Date()), 5_000);
-    cache.set('r', mkEnv(/abc/gi), 5_000);
-    cache.set('arr', mkEnv([1, 'two', { three: 3 }]), 5_000);
-    cache.set('h', mkEnv(hostile), 5_000);
-    expect(cache.byteSize).toBeGreaterThan(40);
-
-    // Sync cache.get() throw with and without onCacheError
-    const syncThrowAdapter = {
-      get() {
-        throw new Error('sync get failure');
-      },
-      set() {},
-      delete() {},
-    };
-    const shield = new StampedeShield<string>(syncThrowAdapter);
-    await expect(shield.getOrSet('k', async () => 'x')).rejects.toThrow('sync get failure');
-    await expect(shield.getOrSetWithMeta('k', async () => 'x')).rejects.toThrow('sync get failure');
-
-    const onCacheError = vi.fn();
-    expect(await shield.getOrSet('k', async () => 'recovered', { onCacheError })).toBe('recovered');
-    expect(onCacheError).toHaveBeenCalledWith(expect.any(Error), 'get', 'k');
-
-    // Pre-aborted caller after sync cache error reports error then rejects with AbortError
-    const ac = new AbortController();
-    const abortingSyncAdapter = {
-      get() {
-        ac.abort(new Error('aborted during get'));
-        throw new Error('sync get err');
-      },
-      set() {},
-      delete() {},
-    };
-    const s2 = new StampedeShield<string>(abortingSyncAdapter);
-    await expect(s2.getOrSet('k', async () => 'x', { signal: ac.signal, onCacheError })).rejects.toThrow(
-      'aborted during get',
-    );
-  });
 });
 
 describe('StampedeShield', () => {
@@ -1089,23 +1036,5 @@ describe('StampedeShield', () => {
     await purgePromise;
     expect(backing.get('race')?.value).toBe('v2-fresh');
     expect(backing.get('race')?.expiry).toBeGreaterThan(Date.now());
-  });
-
-  it('triggers XFetch refresh cleanly on sync fresh-hit fast path in getOrSet() and getOrSetWithMeta()', async () => {
-    const cache = new MemoryCacheAdapter<string>();
-    const shield = new StampedeShield(cache);
-    await shield.getOrSet('xf', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000 });
-    vi.spyOn(Math, 'random').mockReturnValue(Number.EPSILON);
-
-    let refreshCalls = 0;
-    const loader = async () => {
-      refreshCalls += 1;
-      return 'v2';
-    };
-    const val = await shield.getOrSet('xf', loader, { ttlMs: 1_000, staleTtlMs: 5_000, beta: 1_000 });
-    expect(val).toBe('v1');
-    await flushAsyncWork();
-    expect(refreshCalls).toBe(1);
-    expect(cache.get('xf')?.value).toBe('v2');
   });
 });

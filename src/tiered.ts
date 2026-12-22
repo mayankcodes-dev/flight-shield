@@ -48,41 +48,12 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
     this.onL2Error = options.onL2Error;
   }
 
-  get(key: string): ShieldEnvelope<T> | undefined | Promise<ShieldEnvelope<T> | undefined> {
-    let l1Result: ShieldEnvelope<T> | null | undefined | Promise<ShieldEnvelope<T> | null | undefined>;
-    try {
-      l1Result = this.l1.get(key);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-
-    // Synchronous L1 hit avoids Promise allocation and an extra microtask hop.
-    if (
-      l1Result === null ||
-      (typeof l1Result !== 'object' && typeof l1Result !== 'function') ||
-      typeof (l1Result as PromiseLike<unknown>).then !== 'function'
-    ) {
-      if (l1Result !== null && l1Result !== undefined) {
-        return l1Result as ShieldEnvelope<T>;
-      }
-      return this.getFromL2(key);
-    }
-
-    return this.getAfterAsyncL1(key, l1Result as Promise<ShieldEnvelope<T> | null | undefined>);
-  }
-
-  private async getAfterAsyncL1(
-    key: string,
-    pendingL1: Promise<ShieldEnvelope<T> | null | undefined>,
-  ): Promise<ShieldEnvelope<T> | undefined> {
-    const l1Hit = await pendingL1;
+  async get(key: string): Promise<ShieldEnvelope<T> | undefined> {
+    const l1Hit = await this.l1.get(key);
     if (l1Hit !== null && l1Hit !== undefined) {
       return l1Hit;
     }
-    return this.getFromL2(key);
-  }
 
-  private async getFromL2(key: string): Promise<ShieldEnvelope<T> | undefined> {
     let l2Hit: ShieldEnvelope<T> | null | undefined;
     try {
       l2Hit = await this.l2.get(key);

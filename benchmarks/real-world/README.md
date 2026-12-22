@@ -63,27 +63,23 @@ Raw JSON outputs live in [`./results/`](./results/):
 
 | Cache | Exit Code | Outcome | Retained | Peak Heap | Peak RSS | Time |
 | --- | ---: | --- | --- | ---: | ---: | ---: |
-| Unbounded `Map` | 134 | CRASH (OOM) | crashed | exceeded 128 MiB | OOM | 354 ms |
-| `MemoryCacheAdapter({ maxBytes: 16 MiB })` | 0 | SURVIVED | 65 entries (15.87 MiB) | 84.67 MiB | 127.8 MiB | 454.2 ms |
-
-*(Down from `1,184.6 ms` before replacing `JSON.stringify` sizing with recursive walking + runtime-safe `Buffer.byteLength` — **2.61× faster** with zero dependencies and zero Node imports.)*
+| Unbounded `Map` | 134 | CRASH (OOM) | crashed | exceeded 128 MiB | OOM | 393 ms |
+| `MemoryCacheAdapter({ maxBytes: 16 MiB })` | 0 | SURVIVED | 65 entries (15.87 MiB) | 82.52 MiB | 133.79 MiB | 1,184.6 ms |
 
 ### 3. Fair Head-to-Head on Identical Infra (`03-head-to-head.bench.mjs`)
 
 Same Node.js `v26.13.1`, same Redis 7.0 TCP server, same payload, 20-op warmup:
 
-- `flight-shield` v3.5.0: **0 runtime deps** (`dist/index.js`: 46.9 KB, `dist/http.js`: 13.8 KB)
+- `flight-shield` v3.5.0: **0 runtime deps** (`dist/index.js`: 42.1 KB, `dist/http.js`: 13.6 KB)
 - `async-cache-dedupe` v3.4.0: 2 runtime deps
 - `bentocache` v1.6.1: 6 runtime deps
 
 | Scenario | `flight-shield` | `async-cache-dedupe` | `bentocache` |
 | --- | ---: | ---: | ---: |
-| Memory hot reads (20k ops) | 819,817 ops/s (p99 0.0035 ms) | 722,016 ops/s (p99 0.0043 ms) | 460,515 ops/s (p99 0.0081 ms) |
-| Tiered L1 + Redis L2 (20k ops) | 1,898,326 ops/s (p99 0.0016 ms) | — (single-tier) | 411,573 ops/s (p99 0.0086 ms) |
-| Single-tier Redis L2 (500 ops, TCP) | 4,585 ops/s (p99 0.3404 ms) | 4,632 ops/s (p99 0.2951 ms) | 4,784 ops/s (p99 0.2805 ms) |
-| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 42.73 ms wall (p99 42.15 ms) | 1 DB call · 36.35 ms wall (p99 36.15 ms) | 1 DB call · 72.59 ms wall (p99 65.93 ms) |
-
-*(Up from `1,117,980 ops/s` on Tiered L1 + Redis L2 before adding the synchronous L1/fresh-hit fast path — **1.70× faster**, and **4.61× faster** than `bentocache`.)*
+| Memory hot reads (20k ops) | 1,079,284 ops/s (p99 0.0026 ms) | 1,276,406 ops/s (p99 0.0019 ms) | 579,176 ops/s (p99 0.0057 ms) |
+| Tiered L1 + Redis L2 (20k ops) | 1,117,980 ops/s (p99 0.0021 ms) | — (single-tier) | 669,174 ops/s (p99 0.0029 ms) |
+| Single-tier Redis L2 (500 ops, TCP) | 4,352 ops/s (p99 0.3158 ms) | 4,711 ops/s (p99 0.3135 ms) | 4,440 ops/s (p99 0.289 ms) |
+| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 30.44 ms wall (p99 30.13 ms) | 1 DB call · 30.21 ms wall (p99 29.97 ms) | 1 DB call · 86.03 ms wall (p99 78.87 ms) |
 
 ### 4. Real PostgreSQL 18.7 N+1 Fan-Out (`04-postgres-nplus1.bench.mjs`)
 
