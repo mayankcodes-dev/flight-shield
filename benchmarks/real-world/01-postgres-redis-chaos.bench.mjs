@@ -260,14 +260,14 @@ try {
     if (path === '/unguarded') {
       loadProduct(42)
         .then((data) => send(200, data))
-        .catch((err) => send(503, { error: err.message }));
+        .catch(() => send(503, { error: 'Service Unavailable' }));
       return;
     }
 
     if (path === '/singleflight') {
       sf.do('product:42', () => loadProduct(42))
         .then((data) => send(200, data))
-        .catch((err) => send(503, { error: err.message }));
+        .catch(() => send(503, { error: 'Service Unavailable' }));
       return;
     }
 
@@ -283,17 +283,17 @@ try {
           await redisNaive.set('bench:naive:product:42', JSON.stringify(data), 'PX', 60_000);
           send(200, data, 'MISS');
         })
-        .catch((err) => send(500, { error: err.message }));
+        .catch(() => send(500, { error: 'Internal Server Error' }));
       return;
     }
 
     if (path === '/swr-shield') {
-      swrHandler(req, res, (err) => send(500, { error: String(err) }));
+      swrHandler(req, res, () => send(500, { error: 'Internal Server Error' }));
       return;
     }
 
     if (path === '/tiered-shield') {
-      tieredHandler(req, res, (err) => send(500, { error: String(err) }));
+      tieredHandler(req, res, () => send(500, { error: 'Internal Server Error' }));
       return;
     }
 

@@ -62,8 +62,10 @@ const server = createServer((req, res) => {
     return;
   }
   productHandler(req, res, (err) => {
+    console.error(err);
     res.statusCode = 500;
-    res.end(JSON.stringify({ error: String(err) }));
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: 'Internal Server Error' }));
   });
 });
 

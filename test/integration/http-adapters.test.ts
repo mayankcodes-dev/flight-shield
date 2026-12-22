@@ -45,6 +45,14 @@ function fastifyReply(res: ServerResponse): FastifyReplyLike {
   };
 }
 
+function sendUnexpectedError(res: ServerResponse): void {
+  if (!res.writableEnded) {
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: 'Internal Server Error' }));
+  }
+}
+
 describe('integration: flight-shield/http over real loopback HTTP', () => {
   it('coalesces 25 concurrent HTTP GETs, sets X-Cache headers, soft-purges via PATCH, and survives Redis outage', async () => {
     const store = new Map<string, string>();
@@ -99,10 +107,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
         });
         return;
       }
-      handler(req, res, (err) => {
-        res.statusCode = 500;
-        res.end(String(err));
-      });
+      handler(req, res, () => sendUnexpectedError(res));
     });
 
     const baseUrl = await listen(server);
@@ -162,10 +167,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
       res.once('close', () => {
         if (!res.writableEnded) disconnected = true;
       });
-      handler(req, res, (err) => {
-        res.statusCode = 500;
-        res.end(String(err));
-      });
+      handler(req, res, () => sendUnexpectedError(res));
     });
 
     const baseUrl = await listen(server);
@@ -296,12 +298,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
           response.headers.forEach((value, name) => res.setHeader(name, value));
           res.end(await response.text());
         },
-        (error: unknown) => {
-          if (!res.writableEnded) {
-            res.statusCode = 500;
-            res.end(String(error));
-          }
-        },
+        () => sendUnexpectedError(res),
       );
     });
 
