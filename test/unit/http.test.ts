@@ -19,6 +19,17 @@ import {
 } from '../../src/http.js';
 
 describe('flight-shield/http unit tests', () => {
+  it.each([
+    ['a=1&B=2', 'B=2&a=1'],
+    ['tag=a&tag=B', 'tag=B&tag=a'],
+    ['b=1&A=2', 'A=2&b=1'],
+  ])('orders query names and values by UTF-16 code unit for %s', (query, sorted) => {
+    const base = 'https://api.example.com/items?';
+    const expected = `GET:${base}${sorted}`;
+    expect(defaultHttpKey(new Request(base + query))).toBe(expected);
+    expect(defaultHttpKey(new Request(base + sorted))).toBe(expected);
+  });
+
   it('canonicalizes query parameters and method in defaultHttpKey()', () => {
     const a = new Request('https://api.example.com/items?b=2&a=1&a=0');
     const b = new Request('https://api.example.com/items?a=0&b=2&a=1');

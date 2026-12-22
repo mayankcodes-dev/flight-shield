@@ -151,6 +151,10 @@ function normalizeMethods(methods?: readonly string[]): Set<string> {
   return new Set(source.map((m) => m.toUpperCase()));
 }
 
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function canonicalizeUrl(rawUrl: string): string {
   const isAbsolute = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
   const trimmed = isAbsolute ? rawUrl : rawUrl.trimStart();
@@ -165,7 +169,7 @@ function canonicalizeUrl(rawUrl: string): string {
     return rawUrl;
   }
   const sorted = Array.from(url.searchParams.entries()).sort((a, b) =>
-    a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]),
+    a[0] === b[0] ? compareCodeUnits(a[1], b[1]) : compareCodeUnits(a[0], b[0]),
   );
   const query = new URLSearchParams(sorted).toString();
   const base = isAbsolute
