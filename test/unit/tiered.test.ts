@@ -333,4 +333,38 @@ describe('TieredCacheAdapter', () => {
       vi.useRealTimers();
     }
   });
+
+  it('tracks multiple concurrent L2 reads in flight and multiple mutations during an L2 read', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    const releaseReads: Array<() => void> = [];
+    const l2: CacheAdapter<string> = {
+      async get() {
+        await new Promise<void>((resolve) => {
+          releaseReads.push(resolve);
+        });
+        return makeEnvelope('from-l2', 5_000, 5_000);
+      },
+      set() {},
+      delete() {},
+    };
+
+    const tiered = new TieredCacheAdapter({ l1, l2 });
+    // Two concurrent L2 reads on the same key -> first settler leaves remaining > 0
+    const r1 = tiered.get('dup');
+    const r2 = tiered.get('dup');
+    while (releaseReads.length > 0) releaseReads.shift()!();
+    const [res1, res2] = await Promise.all([r1, r2]);
+    expect(res1?.value).toBe('from-l2');
+    expect(res2?.value).toBe('from-l2');
+
+    // Multiple writes during an in-flight L2 read -> mutationEpochs increments past 1 and blocks stale backfill
+    l1.clear();
+    const inFlight = tiered.get('race');
+    await tiered.set('race', makeEnvelope('w1'), 5_000);
+    await tiered.set('race', makeEnvelope('w2'), 5_000);
+    while (releaseReads.length > 0) releaseReads.shift()!();
+    const winner = await inFlight;
+    expect(winner?.value).toBe('from-l2');
+    expect(l1.get('race')?.value).toBe('w2');
+  });
 });

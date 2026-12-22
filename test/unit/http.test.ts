@@ -1121,4 +1121,154 @@ describe('withWebShield no-store passthrough', () => {
     expect(res.headers.get('content-encoding')).toBe('gzip');
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(payload);
   });
+
+  it('covers Vary: Accept-Encoding caching, key functions, omitted method/url defaults, finish/close cleanup, and post-load writableEnded', async () => {
+    const webShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    // Benign Vary header remains cacheable
+    let varyCalls = 0;
+    const okVary = withWebShield(
+      webShield,
+      async () => {
+        varyCalls += 1;
+        return Response.json({ ok: varyCalls }, { headers: { vary: 'Accept-Encoding' } });
+      },
+      { ttlMs: 5_000, beta: 0, key: 'ok-vary' },
+    );
+    expect((await okVary(new Request('https://example.com/v'))).headers.get('x-cache')).toBe('MISS');
+    expect((await okVary(new Request('https://example.com/v'))).headers.get('x-cache')).toBe('FRESH');
+    expect(varyCalls).toBe(1);
+
+    // Hono with key function resolver
+    const honoMw = withHonoShield(webShield, {
+      ttlMs: 5_000,
+      beta: 0,
+      key: (req) => `hfn:${new URL(req.url).pathname}`,
+    });
+    const hCtx: HonoContextLike = {
+      req: { raw: new Request('https://hono.dev/fn') },
+      res: new Response('placeholder'),
+    };
+    await honoMw(hCtx, async () => {
+      hCtx.res = Response.json({ fn: true });
+    });
+    expect(hCtx.res.headers.get('x-cache')).toBe('MISS');
+
+    // Express: function key, close when writableEnded=true (no abort), finish event detaches listeners,
+    // omitted method/url fallback, and writableEnded flipping true during async load
+    const jsonShield = new StampedeShield<{ n: number }>(new MemoryCacheAdapter());
+    const next = vi.fn();
+    const expFn = withExpressShield(jsonShield, async () => ({ n: 1 }), {
+      key: (req) => `efn:${req.url ?? '/default'}`,
+    });
+    const listeners = new Map<string, Array<() => void>>();
+    const emit = (ev: string) => {
+      for (const fn of [...(listeners.get(ev) ?? [])]) fn();
+    };
+    const res1: ExpressResponseLike = {
+      writableEnded: false,
+      setHeader() {},
+      end() {
+        this.writableEnded = true;
+        emit('close');
+        emit('finish');
+      },
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev)!.push(fn);
+      },
+      off(ev, fn) {
+        listeners.set(ev, (listeners.get(ev) ?? []).filter((l) => l !== fn));
+      },
+    };
+    await expFn({}, res1, next);
+    expect(next).not.toHaveBeenCalled();
+
+    // Express: omitted method + url, writableEnded flips true during load -> skips sending
+    const expDefault = withExpressShield(jsonShield, async () => {
+      res2.writableEnded = true;
+      return { n: 2 };
+    });
+    const res2: ExpressResponseLike = {
+      writableEnded: false,
+      setHeader() {},
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev)!.push(fn);
+      },
+      off(ev, fn) {
+        listeners.set(ev, (listeners.get(ev) ?? []).filter((l) => l !== fn));
+      },
+    };
+    // Trigger finish before settlement to cover onFinish -> detach()
+    const pendingExp = expDefault({}, res2, next);
+    emit('finish');
+    await pendingExp;
+    expect(next).not.toHaveBeenCalled();
+
+    // Fastify: omitted method + url -> falls back to req.raw.url and '/'
+    const fastifyShield = new StampedeShield<{ n: number }>(new MemoryCacheAdapter());
+    const fastifyReply: FastifyReplyLike = { header() {} };
+    const fastifyHandler = withFastifyShield(fastifyShield, async () => ({ n: 3 }));
+    expect(await fastifyHandler({ raw: { url: '/raw-path' } }, fastifyReply)).toEqual({ n: 3 });
+    expect(await fastifyHandler({}, fastifyReply)).toEqual({ n: 3 });
+
+    // Quoted escaped char in Cache-Control directive + string literal keys on Hono/Express/Fastify
+    const escBypass = withWebShield(
+      webShield,
+      async () => Response.json({ esc: 1 }, { headers: { 'cache-control': 'ext="a\\"b", no-store' } }),
+      { ttlMs: 5_000, key: 'esc-cache-ctrl' },
+    );
+    expect((await escBypass(new Request('https://example.com/esc1'))).headers.get('x-cache')).toBe('MISS');
+    expect((await escBypass(new Request('https://example.com/esc2'))).headers.get('x-cache')).toBe('MISS');
+
+    const unclosedQuote = withWebShield(
+      webShield,
+      async () => Response.json({ esc: 2 }, { headers: { 'cache-control': 'ext="a\\' } }),
+      { ttlMs: 5_000, key: 'unclosed-quote' },
+    );
+    expect((await unclosedQuote(new Request('https://example.com/uq1'))).headers.get('x-cache')).toBe('MISS');
+    expect((await unclosedQuote(new Request('https://example.com/uq2'))).headers.get('x-cache')).toBe('FRESH');
+
+    const honoLiteral = withHonoShield(webShield, { ttlMs: 5_000, beta: 0, key: 'hono-literal-key' });
+    const hLitCtx1: HonoContextLike = {
+      req: { raw: new Request('https://hono.dev/lit-1') },
+      res: new Response('placeholder'),
+    };
+    await honoLiteral(hLitCtx1, async () => { hLitCtx1.res = Response.json({ lit: true }); });
+    expect(hLitCtx1.res.headers.get('x-cache')).toBe('MISS');
+    const hLitCtx2: HonoContextLike = {
+      req: { raw: new Request('https://hono.dev/lit-2') },
+      res: new Response('placeholder'),
+    };
+    await honoLiteral(hLitCtx2, async () => { hLitCtx2.res = Response.json({ lit: false }); });
+    expect(hLitCtx2.res.headers.get('x-cache')).toBe('FRESH');
+
+    const expLiteral = withExpressShield(jsonShield, async () => ({ n: 4 }), { key: 'exp-literal-key' });
+    const expHeaders: Record<string, string> = {};
+    const expResLit: ExpressResponseLike = {
+      writableEnded: false,
+      setHeader(name, value) { expHeaders[name.toLowerCase()] = String(value); },
+      end() { this.writableEnded = true; },
+    };
+    await expLiteral({ method: 'GET', url: '/u' }, expResLit, next);
+    expect(expHeaders['x-cache']).toBe('MISS');
+
+    const expUrlFallback = withExpressShield(jsonShield, async () => ({ n: 5 }));
+    await expUrlFallback({ method: 'GET', url: '/only-url' }, {
+      writableEnded: false,
+      setHeader() {},
+      end() { this.writableEnded = true; },
+    }, next);
+
+    const fastifyLiteral = withFastifyShield(fastifyShield, async () => ({ n: 6 }), { key: 'fastify-literal-key' });
+    expect(await fastifyLiteral({ method: 'GET', url: '/fast' }, fastifyReply)).toEqual({ n: 6 });
+    expect(await fastifyLiteral({ method: 'GET', url: '/fast-2' }, fastifyReply)).toEqual({ n: 6 });
+
+    // Hono with request.body !== null skips re-binding signal so sharedRequest === previousRequest
+    const honoPostMw = withHonoShield(webShield, { ttlMs: 5_000, methods: ['POST'], key: 'hono-post-body' });
+    const postRaw = new Request('https://hono.dev/post-body', { method: 'POST', body: 'payload' });
+    const hPostCtx: HonoContextLike = { req: { raw: postRaw }, res: new Response('placeholder') };
+    await honoPostMw(hPostCtx, async () => { hPostCtx.res = Response.json({ posted: true }); });
+    expect(hPostCtx.res.headers.get('x-cache')).toBe('MISS');
+  });
 });

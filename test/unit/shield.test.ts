@@ -1469,6 +1469,11 @@ describe('StampedeShield', () => {
 
     const onCacheError = vi.fn();
     expect(await strict.getOrSet('k', async () => 'recovered', { onCacheError })).toBe('recovered');
+    expect(await strict.getOrSetWithMeta('k', async () => 'recovered-meta', { onCacheError })).toMatchObject({
+      value: 'recovered-meta',
+      status: 'miss',
+      cacheError: true,
+    });
     expect(onCacheError).toHaveBeenCalledWith(expect.any(Error), 'get', 'k');
 
     const ac = new AbortController();
@@ -1505,6 +1510,14 @@ describe('StampedeShield', () => {
     expect(refreshes).toBe(1);
     expect(cache.get('obj')?.value).toEqual({ count: 42 });
 
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    const noRef = await shield.getOrSetWithMeta('obj', loader, { ttlMs: 1_000, staleTtlMs: 5_000, clone: true });
+    expect(noRef.revalidated).toBe(false);
+    vi.spyOn(Math, 'random').mockReturnValue(Number.EPSILON);
+    const yesRef = await shield.getOrSetWithMeta('obj', loader, { ttlMs: 1_000, staleTtlMs: 5_000, beta: 1_000, clone: true });
+    expect(yesRef.revalidated).toBe(true);
+    await flushAsyncWork();
+
     const preAborted = new AbortController();
     preAborted.abort(new Error('pre-cancelled'));
     await expect(shield.getOrSet('obj', loader, { signal: preAborted.signal })).rejects.toThrow('pre-cancelled');
@@ -1527,6 +1540,248 @@ describe('StampedeShield', () => {
     bytesCache.set('arr', env([1, 'two', { nested: true }, null]), 5_000);
     bytesCache.set('hostile', env(hostile), 5_000);
     bytesCache.set('shadow', env({ constructor: Object, data: 'hello' }), 5_000);
+    bytesCache.set('errCause', env(new Error('caused', { cause: 'root' })), 5_000);
+    const noStackErr = new Error('no-stack');
+    delete noStackErr.stack;
+    bytesCache.set('errNoStack', env(noStackErr), 5_000);
     expect(bytesCache.byteSize).toBeGreaterThan(20);
+  });
+
+  it('covers pure-JS UTF-8 fallback (no Buffer), expired get(), sync/async edge branches, softPurge mid-dynamic-ttl, and softTimeout abort edges', async () => {
+    // 1. Simulate Worker/browser environment without globalThis.Buffer so >=64 char strings hit pure-JS UTF-8 loop
+    const savedBuffer = globalThis.Buffer;
+    vi.resetModules();
+    (globalThis as { Buffer?: unknown }).Buffer = undefined;
+    try {
+      const edgeShieldMod = await import('../../src/shield.js');
+      const edgeCache = new edgeShieldMod.MemoryCacheAdapter<string>({ maxEntries: 10 });
+      const longStr = 'a'.repeat(64) + 'é中😀\ud800x';
+      edgeCache.set('edge-key', {
+        value: longStr,
+        deltaMs: 1,
+        expiry: Date.now() + 5_000,
+        staleExpiry: Date.now() + 5_000,
+      }, 5_000);
+      expect(edgeCache.byteSize).toBe(8 + 64 + 2 + 3 + 4 + 3 + 1);
+      edgeCache.set('edge-tail', {
+        value: 'a'.repeat(64) + '\ud800',
+        deltaMs: 1,
+        expiry: Date.now() + 5_000,
+        staleExpiry: Date.now() + 5_000,
+      }, 5_000);
+    } finally {
+      (globalThis as { Buffer?: unknown }).Buffer = savedBuffer;
+    }
+
+    // 2. MemoryCacheAdapter.get() on expired entry + set(absent, env, 0)
+    const mem = new MemoryCacheAdapter<string>(10);
+    mem.set('absent', { value: 'x', deltaMs: 1, expiry: Date.now() + 100, staleExpiry: Date.now() + 100 }, 0);
+    expect(mem.size).toBe(0);
+    mem.set('exp-direct', { value: 'x', deltaMs: 1, expiry: Date.now() + 15, staleExpiry: Date.now() + 15 }, 15);
+    await delay(30);
+    expect(mem.get('exp-direct')).toBeUndefined();
+
+    // 3. getOrSetWithMeta option validation + caller AbortSignal with undefined reason
+    const shield = new StampedeShield(mem);
+    await expect(shield.getOrSetWithMeta('k', async () => 'v', { ttlMs: -1 })).rejects.toThrow(RangeError);
+    const noReasonSignal = {
+      aborted: true,
+      reason: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as AbortSignal;
+    await expect(shield.getOrSet('k', async () => 'v', { signal: noReasonSignal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    // 4. Async cache.get() fresh hit with beta === 0, beta > 0 XFetch trigger, and cache.set() throwing without onCacheError
+    const asyncBacking = new MemoryCacheAdapter<string>();
+    const asyncAdapter = {
+      async get(key: string) {
+        return asyncBacking.get(key);
+      },
+      async set(key: string, env: { value: string; deltaMs: number; expiry: number; staleExpiry: number }, pxMs: number) {
+        if (key === 'throw-set') throw new Error('set failed');
+        asyncBacking.set(key, env, pxMs);
+      },
+      async delete(key: string) {
+        asyncBacking.delete(key);
+      },
+    };
+    const asyncShield = new StampedeShield(asyncAdapter);
+    await asyncShield.getOrSet('af', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000 });
+    expect((await asyncShield.getOrSetWithMeta('af', async () => 'v2', { ttlMs: 1_000, beta: 0 })).revalidated).toBe(false);
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    expect((await asyncShield.getOrSetWithMeta('af', async () => 'v2', { ttlMs: 1_000, beta: 1 })).revalidated).toBe(false);
+    vi.spyOn(Math, 'random').mockReturnValue(Number.EPSILON);
+    expect((await asyncShield.getOrSetWithMeta('af', async () => 'v2', { ttlMs: 1_000, beta: 1_000 })).revalidated).toBe(true);
+    await flushAsyncWork();
+    await expect(asyncShield.getOrSet('throw-set', async () => 'boom', { ttlMs: 1_000 })).rejects.toThrow('set failed');
+
+    // 5. softPurge invoked inside dynamic ttlMs callback skips cache.set() (second epoch guard)
+    const dynShield = new StampedeShield(mem);
+    await dynShield.getOrSet('dyn-race', async () => 'v', {
+      ttlMs: () => {
+        void dynShield.softPurge('dyn-race');
+        return 5_000;
+      },
+      staleTtlMs: 5_000,
+    });
+    expect(mem.get('dyn-race')).toBeUndefined();
+
+    // 6. softTimeoutMs: custom signal aborting during addEventListener + late post-settlement abort listener
+    await mem.set('st-edge', {
+      value: 'old',
+      deltaMs: 1,
+      expiry: 0,
+      staleExpiry: Date.now() + 5_000,
+    }, 5_000);
+    const syncAbortSignal = {
+      aborted: false,
+      reason: new Error('sync soft abort'),
+      addEventListener() {
+        syncAbortSignal.aborted = true;
+      },
+      removeEventListener() {},
+    };
+    await expect(
+      shield.getOrSet('st-edge', () => new Promise<string>(() => {}), {
+        ttlMs: 1_000,
+        staleTtlMs: 5_000,
+        softTimeoutMs: 100,
+        signal: syncAbortSignal as unknown as AbortSignal,
+      }),
+    ).rejects.toThrow('sync soft abort');
+
+    let capturedSoftAbort: (() => void) | undefined;
+    const lateSoftSignal = {
+      aborted: false,
+      reason: new Error('late soft'),
+      addEventListener(_ev: string, fn: () => void) {
+        capturedSoftAbort = fn;
+      },
+      removeEventListener() {},
+    } as unknown as AbortSignal;
+    const s3 = new StampedeShield(new MemoryCacheAdapter<string>());
+    await s3.getOrSet('st-late', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000 });
+    await s3.softPurge('st-late');
+    const fastOutcome = await s3.getOrSetWithMeta('st-late', async () => 'v2', {
+      ttlMs: 1_000,
+      staleTtlMs: 5_000,
+      softTimeoutMs: 100,
+      signal: lateSoftSignal,
+    });
+    expect(fastOutcome.value).toBe('v2');
+    expect(() => capturedSoftAbort?.()).not.toThrow();
+
+    // 7. Envelope returned with staleExpiry <= Date.now() falls through to cold miss
+    mem.set('hard-exp', {
+      value: 'expired',
+      deltaMs: 1,
+      expiry: 0,
+      staleExpiry: Date.now() - 10,
+    }, 5_000);
+    expect(await shield.getOrSetWithMeta('hard-exp', async () => 'reloaded', { ttlMs: 1_000 })).toMatchObject({
+      value: 'reloaded',
+      status: 'miss',
+    });
+
+    // 8. S3-FIFO byte-budget small eviction, ghost eviction, direct main eviction, and small-drain -> main eviction
+    const mkEnv = (value: string) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + 10_000,
+      staleExpiry: Date.now() + 10_000,
+    });
+
+    // 8a. Small byte-budget overflow (s3SmallBytes > s3SmallMaxBytes while s3Small.size <= s3SmallMaxEntries)
+    const s3SmallBytes = new MemoryCacheAdapter<string>({
+      maxEntries: 50,
+      maxBytes: 50,
+      sizeOf: () => 20,
+      evictionPolicy: 's3-fifo',
+    });
+    s3SmallBytes.set('sb1', mkEnv('v'), 10_000);
+    s3SmallBytes.set('sb2', mkEnv('v'), 10_000);
+    s3SmallBytes.set('sb3', mkEnv('v'), 10_000);
+    expect(s3SmallBytes.byteSize).toBeLessThanOrEqual(50);
+
+    // 8b. Ghost cap overflow (>= 16 cold evictions)
+    const s3Ghost = new MemoryCacheAdapter<string>({
+      maxEntries: 20,
+      maxBytes: 250,
+      sizeOf: () => 10,
+      evictionPolicy: 's3-fifo',
+    });
+    for (let i = 0; i < 45; i += 1) {
+      s3Ghost.set(`g-${i}`, mkEnv('v'), 10_000);
+    }
+    expect(s3Ghost.size).toBeLessThanOrEqual(20);
+
+    // 8c. Evict from S3-Main with s3Small empty (s3Small.size === 0 branch) & with non-over-limit small (smallOver false branch)
+    const s3MainBranch = new MemoryCacheAdapter<string>({
+      maxEntries: 10,
+      maxBytes: 40,
+      sizeOf: (v) => v.length,
+      evictionPolicy: 's3-fifo',
+    });
+    // s3SmallMaxBytes = 4 -> second 25B write overflows 40B and evicts g1 to ghost; third evicts g2 to ghost
+    s3MainBranch.set('g1', mkEnv('1'.repeat(25)), 10_000);
+    s3MainBranch.set('g2', mkEnv('2'.repeat(25)), 10_000);
+    s3MainBranch.set('g3', mkEnv('3'.repeat(25)), 10_000);
+    s3MainBranch.delete('g3'); // s3Small is now empty; g1 & g2 are in s3Ghost
+    s3MainBranch.set('g1', mkEnv('1'.repeat(25)), 10_000); // straight to s3Main (25B)
+    s3MainBranch.set('g2', mkEnv('2'.repeat(25)), 10_000); // s3Small.size === 0, byte overflow -> evictS3Main()!
+    expect(s3MainBranch.byteSize).toBeLessThanOrEqual(40);
+
+    // Dedicated test for smallOver === false (s3Small has 1 tiny unvisited item <= s3SmallMaxBytes, ghost inserts overflow Main)
+    const s3SmallSafe = new MemoryCacheAdapter<string>({
+      maxEntries: 10,
+      maxBytes: 40,
+      sizeOf: (v) => v.length,
+      evictionPolicy: 's3-fifo',
+    });
+    s3SmallSafe.set('gg1', mkEnv('x'.repeat(25)), 10_000);
+    s3SmallSafe.set('gg2', mkEnv('y'.repeat(25)), 10_000); // evicts gg1 -> ghost
+    s3SmallSafe.set('gg3', mkEnv('z'.repeat(25)), 10_000); // evicts gg2 -> ghost; s3Small has gg3 (25B)
+    s3SmallSafe.set('tiny', mkEnv('t'.repeat(4)), 10_000); // 29B <= 40B, s3Small.size = 2 > 1 -> evicts gg3 -> s3Small has tiny (4B <= 4B)
+    s3SmallSafe.set('gg1', mkEnv('1'.repeat(25)), 10_000); // straight to s3Main (29B total)
+    s3SmallSafe.set('gg2', mkEnv('2'.repeat(25)), 10_000); // total 54B > 40B, smallOver=false, s3Main.size>0 -> evictS3Main()!
+    expect(s3SmallSafe.byteSize).toBeLessThanOrEqual(40);
+
+    // Dedicated test for evictS3Small draining all visited items from Small -> falling through to evictS3Main() (line 842)
+    const s3DrainAll = new MemoryCacheAdapter<string>({
+      maxEntries: 10,
+      maxBytes: 40,
+      sizeOf: (v) => v.length,
+      evictionPolicy: 's3-fifo',
+    });
+    s3DrainAll.set('gh', mkEnv('g'.repeat(25)), 10_000);
+    s3DrainAll.set('vis', mkEnv('v'.repeat(25)), 10_000); // 50B > 40B -> evicts gh -> ghost, vis stays in s3Small
+    s3DrainAll.get('vis'); // vis.freq = 1
+    s3DrainAll.set('gh', mkEnv('m'.repeat(25)), 10_000); // gh -> s3Main (25B), total 50B > 40B, smallOver=true (25B > 4B), vis promoted -> s3Small empties -> L842 evictS3Main()!
+    expect(s3DrainAll.byteSize).toBeLessThanOrEqual(40);
+
+    // 8d. Promote visited entries from Small -> Main and exercise freq > 0 demotion inside evictS3Main()
+    const s3Promo = new MemoryCacheAdapter<string>({ maxEntries: 4, evictionPolicy: 's3-fifo' });
+    for (let i = 0; i < 8; i += 1) {
+      s3Promo.set(`k${i}`, mkEnv('v'), 10_000);
+      s3Promo.get(`k${i}`);
+      if (i > 0) s3Promo.get(`k${i - 1}`);
+    }
+    expect(s3Promo.size).toBeLessThanOrEqual(4);
+
+    // 9. SIEVE unlinkSieve(sieveHead) when sieveHand === sieveHead (single-item and multi-item)
+    const sieveOne = new MemoryCacheAdapter<string>({ maxEntries: 2, evictionPolicy: 'sieve' });
+    sieveOne.set('only', mkEnv('v'), 10_000);
+    sieveOne.delete('only'); // sieveHand === entry && entry.prev === null && sieveTail === entry
+
+    const sieveWrap = new MemoryCacheAdapter<string>({ maxEntries: 2, evictionPolicy: 'sieve' });
+    sieveWrap.set('sa', mkEnv('v'), 10_000);
+    sieveWrap.set('sb', mkEnv('v'), 10_000);
+    sieveWrap.get('sa');
+    sieveWrap.set('sc', mkEnv('v'), 10_000); // evicts unvisited sb, sets sieveHand = nextHand (sc === sieveHead!)
+    sieveWrap.delete('sc'); // sieveHand === entry && entry.prev === null && sieveTail !== entry!
+    expect(sieveWrap.size).toBe(1);
   });
 });
