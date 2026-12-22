@@ -209,6 +209,7 @@ function defaultShouldCacheResponse(response: Response): boolean {
 
 function isTextContentType(contentType: string): boolean {
   const [mediaType, ...parameters] = contentType.split(';');
+  /* v8 ignore next -- String.split always yields at least one element */
   const lower = mediaType?.trim().toLowerCase() ?? '';
   // Response.text() always decodes as UTF-8, regardless of the declared charset.
   for (const parameter of parameters) {

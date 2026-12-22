@@ -273,7 +273,25 @@ describe('MemoryCacheAdapter', () => {
 
     const onCacheError = vi.fn();
     expect(await shield.getOrSet('k', async () => 'recovered', { onCacheError })).toBe('recovered');
+    expect(await shield.getOrSetWithMeta('k', async () => 'recovered-meta', { onCacheError })).toMatchObject({
+      value: 'recovered-meta',
+      status: 'miss',
+      cacheError: true,
+    });
     expect(onCacheError).toHaveBeenCalledWith(expect.any(Error), 'get', 'k');
+
+    // Envelope returned with staleExpiry <= Date.now() falls through to foreground cold miss
+    cache.set('hard-exp', {
+      value: 'expired',
+      deltaMs: 1,
+      expiry: 0,
+      staleExpiry: Date.now() - 10,
+    }, 5_000);
+    const hardExpShield = new StampedeShield(cache);
+    expect(await hardExpShield.getOrSetWithMeta('hard-exp', async () => 'reloaded', { ttlMs: 1_000 })).toMatchObject({
+      value: 'reloaded',
+      status: 'miss',
+    });
 
     // Pre-aborted caller after sync cache error reports error then rejects with AbortError
     const ac = new AbortController();
@@ -1107,5 +1125,136 @@ describe('StampedeShield', () => {
     await flushAsyncWork();
     expect(refreshCalls).toBe(1);
     expect(cache.get('xf')?.value).toBe('v2');
+
+    // Also trigger XFetch via getOrSetWithMeta sync fast path (with clone: true) + non-triggering beta
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    const noRef = await shield.getOrSetWithMeta('xf', loader, { ttlMs: 1_000, staleTtlMs: 5_000, clone: true });
+    expect(noRef.revalidated).toBe(false);
+    vi.spyOn(Math, 'random').mockReturnValue(Number.EPSILON);
+    const yesRef = await shield.getOrSetWithMeta('xf', loader, { ttlMs: 1_000, staleTtlMs: 5_000, beta: 1_000, clone: true });
+    expect(yesRef.revalidated).toBe(true);
+    await flushAsyncWork();
+  });
+
+  it('covers pure-JS UTF-8 fallback (no Buffer), expired get(), sync/async edge branches, softPurge mid-dynamic-ttl, and softTimeout abort edges', async () => {
+    // 1. Simulate Worker/browser environment without globalThis.Buffer so >=64 char strings hit pure-JS UTF-8 loop
+    const savedBuffer = globalThis.Buffer;
+    vi.resetModules();
+    (globalThis as { Buffer?: unknown }).Buffer = undefined;
+    try {
+      const edgeShieldMod = await import('../../src/shield.js');
+      const edgeCache = new edgeShieldMod.MemoryCacheAdapter<string>({ maxEntries: 10 });
+      const longStr = 'a'.repeat(64) + 'é中😀\ud800x';
+      edgeCache.set('edge-key', {
+        value: longStr,
+        deltaMs: 1,
+        expiry: Date.now() + 5_000,
+        staleExpiry: Date.now() + 5_000,
+      }, 5_000);
+      expect(edgeCache.byteSize).toBe(8 + 64 + 2 + 3 + 4 + 3 + 1);
+    } finally {
+      (globalThis as { Buffer?: unknown }).Buffer = savedBuffer;
+    }
+
+    // 2. MemoryCacheAdapter.get() on expired entry + set(absent, env, 0)
+    const mem = new MemoryCacheAdapter<string>(10);
+    mem.set('absent', { value: 'x', deltaMs: 1, expiry: Date.now() + 100, staleExpiry: Date.now() + 100 }, 0);
+    expect(mem.size).toBe(0);
+    mem.set('exp-direct', { value: 'x', deltaMs: 1, expiry: Date.now() + 15, staleExpiry: Date.now() + 15 }, 15);
+    await delay(30);
+    expect(mem.get('exp-direct')).toBeUndefined();
+
+    // 3. getOrSetWithMeta option validation + caller AbortSignal with undefined reason
+    const shield = new StampedeShield(mem);
+    await expect(shield.getOrSetWithMeta('k', async () => 'v', { ttlMs: -1 })).rejects.toThrow(RangeError);
+    const noReasonSignal = {
+      aborted: true,
+      reason: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as AbortSignal;
+    await expect(shield.getOrSet('k', async () => 'v', { signal: noReasonSignal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    // 4. Async cache.get() fresh hit with beta === 0, beta > 0 XFetch trigger, and cache.set() throwing without onCacheError
+    const asyncBacking = new MemoryCacheAdapter<string>();
+    const asyncAdapter = {
+      async get(key: string) {
+        return asyncBacking.get(key);
+      },
+      async set(key: string, env: { value: string; deltaMs: number; expiry: number; staleExpiry: number }, pxMs: number) {
+        if (key === 'throw-set') throw new Error('set failed');
+        asyncBacking.set(key, env, pxMs);
+      },
+      async delete(key: string) {
+        asyncBacking.delete(key);
+      },
+    };
+    const asyncShield = new StampedeShield(asyncAdapter);
+    await asyncShield.getOrSet('af', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000 });
+    expect((await asyncShield.getOrSetWithMeta('af', async () => 'v2', { ttlMs: 1_000, beta: 0 })).revalidated).toBe(false);
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    expect((await asyncShield.getOrSetWithMeta('af', async () => 'v2', { ttlMs: 1_000, beta: 1 })).revalidated).toBe(false);
+    vi.spyOn(Math, 'random').mockReturnValue(Number.EPSILON);
+    expect((await asyncShield.getOrSetWithMeta('af', async () => 'v2', { ttlMs: 1_000, beta: 1_000 })).revalidated).toBe(true);
+    await flushAsyncWork();
+    await expect(asyncShield.getOrSet('throw-set', async () => 'boom', { ttlMs: 1_000 })).rejects.toThrow('set failed');
+
+    // 5. softPurge invoked inside dynamic ttlMs callback skips cache.set() (second epoch guard)
+    const dynShield = new StampedeShield(mem);
+    await dynShield.getOrSet('dyn-race', async () => 'v', {
+      ttlMs: () => {
+        void dynShield.softPurge('dyn-race');
+        return 5_000;
+      },
+      staleTtlMs: 5_000,
+    });
+    expect(mem.get('dyn-race')).toBeUndefined();
+
+    // 6. softTimeoutMs: custom signal aborting during addEventListener + late post-settlement abort listener
+    await mem.set('st-edge', {
+      value: 'old',
+      deltaMs: 1,
+      expiry: 0,
+      staleExpiry: Date.now() + 5_000,
+    }, 5_000);
+    const syncAbortSignal = {
+      aborted: false,
+      reason: new Error('sync soft abort'),
+      addEventListener() {
+        syncAbortSignal.aborted = true;
+      },
+      removeEventListener() {},
+    };
+    await expect(
+      shield.getOrSet('st-edge', () => new Promise<string>(() => {}), {
+        ttlMs: 1_000,
+        staleTtlMs: 5_000,
+        softTimeoutMs: 100,
+        signal: syncAbortSignal as unknown as AbortSignal,
+      }),
+    ).rejects.toThrow('sync soft abort');
+
+    let capturedSoftAbort: (() => void) | undefined;
+    const lateSoftSignal = {
+      aborted: false,
+      reason: new Error('late soft'),
+      addEventListener(_ev: string, fn: () => void) {
+        capturedSoftAbort = fn;
+      },
+      removeEventListener() {},
+    } as unknown as AbortSignal;
+    const s3 = new StampedeShield(new MemoryCacheAdapter<string>());
+    await s3.getOrSet('st-late', async () => 'v1', { ttlMs: 1_000, staleTtlMs: 5_000 });
+    await s3.softPurge('st-late');
+    const fastOutcome = await s3.getOrSetWithMeta('st-late', async () => 'v2', {
+      ttlMs: 1_000,
+      staleTtlMs: 5_000,
+      softTimeoutMs: 100,
+      signal: lateSoftSignal,
+    });
+    expect(fastOutcome.value).toBe('v2');
+    expect(() => capturedSoftAbort?.()).not.toThrow();
   });
 });

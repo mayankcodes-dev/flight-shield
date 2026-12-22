@@ -350,6 +350,7 @@ function estimateValueBytes(value: unknown, seen?: WeakSet<object>): number {
       }
       return total;
     }
+    /* v8 ignore next 2 -- exhaustive typeof union */
     default:
       return 0;
   }
@@ -459,6 +460,7 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
 
     while (this.entries.size > this.maxEntries || this.currentBytes > this.maxBytes) {
       const oldest = this.entries.entries().next().value as [string, MemoryEntry<T>] | undefined;
+      /* v8 ignore next 3 -- invariant guard: map is non-empty when size/bytes exceed positive bounds */
       if (oldest === undefined) {
         break;
       }

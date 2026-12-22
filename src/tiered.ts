@@ -90,7 +90,7 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
       if (this.onL2Error === undefined) {
         throw error;
       }
-      await this.reportL2Error(error, 'get', key);
+      await this.reportL2Error(error, 'get', key, this.onL2Error);
       return undefined;
     }
 
@@ -126,7 +126,7 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
       if (this.onL2Error === undefined) {
         throw error;
       }
-      await this.reportL2Error(error, 'set', key);
+      await this.reportL2Error(error, 'set', key, this.onL2Error);
     }
   }
 
@@ -139,7 +139,7 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
       if (this.onL2Error === undefined) {
         throw error;
       }
-      await this.reportL2Error(error, 'delete', key);
+      await this.reportL2Error(error, 'delete', key, this.onL2Error);
     }
   }
 
@@ -147,11 +147,8 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
     error: unknown,
     operation: CacheOperation,
     key: string,
+    handler: NonNullable<TieredCacheAdapterOptions<T>['onL2Error']>,
   ): Promise<void> {
-    const handler = this.onL2Error;
-    if (handler === undefined) {
-      return;
-    }
     try {
       await handler(error, operation, key);
     } catch {
