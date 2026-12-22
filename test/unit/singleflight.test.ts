@@ -396,4 +396,78 @@ describe('SingleFlight', () => {
     await expect(activePromise).resolves.toBe('done');
     expect(sf.inFlightCount).toBe(0);
   });
+
+  it('enforces options.timeoutMs for coalesced waiters without aborting the shared flight', async () => {
+    const sf = new SingleFlight();
+    let release!: (value: string) => void;
+    let flightAborted = false;
+    const gate = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+
+    const leader = sf.do('report', (signal) => {
+      signal.addEventListener('abort', () => {
+        flightAborted = true;
+      });
+      return gate;
+    });
+
+    const fastWaiter = sf.do('report', async () => 'unused', { timeoutMs: 20 });
+    const slowMetaWaiter = sf.doWithMeta('report', async () => 'unused', { timeoutMs: 500 });
+
+    await expect(fastWaiter).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(flightAborted).toBe(false);
+    expect(sf.inFlightCount).toBe(1);
+
+    release('ok');
+    await expect(leader).resolves.toBe('ok');
+    await expect(slowMetaWaiter).resolves.toEqual({
+      value: 'ok',
+      shared: true,
+      coalescedCount: 3,
+    });
+    expect(sf.inFlightCount).toBe(0);
+    expect(sf.getStats()).toEqual({
+      totalCalls: 3,
+      executedFlights: 1,
+      coalescedCalls: 2,
+      errors: 0,
+    });
+  });
+
+  it('clears waiter timeout timer when the shared flight settles or caller signal aborts early', async () => {
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const sf = new SingleFlight();
+      let release1!: (value: string) => void;
+      const gate1 = new Promise<string>((resolve) => {
+        release1 = resolve;
+      });
+      const leader1 = sf.do('settle-early', () => gate1);
+      const waiter1 = sf.do('settle-early', async () => 'unused', { timeoutMs: 60_000 });
+      const callsBeforeSettle = clearSpy.mock.calls.length;
+      release1('done');
+      await expect(Promise.all([leader1, waiter1])).resolves.toEqual(['done', 'done']);
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(callsBeforeSettle);
+
+      let release2!: (value: string) => void;
+      const gate2 = new Promise<string>((resolve) => {
+        release2 = resolve;
+      });
+      const leader2 = sf.do('abort-early', () => gate2);
+      const ac = new AbortController();
+      const waiter2 = sf.do('abort-early', async () => 'unused', {
+        signal: ac.signal,
+        timeoutMs: 60_000,
+      });
+      const callsBeforeAbort = clearSpy.mock.calls.length;
+      ac.abort(new Error('caller-stopped'));
+      await expect(waiter2).rejects.toThrow('caller-stopped');
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(callsBeforeAbort);
+      release2('still-ok');
+      await expect(leader2).resolves.toBe('still-ok');
+    } finally {
+      clearSpy.mockRestore();
+    }
+  });
 });

@@ -124,7 +124,7 @@ export class SingleFlight {
     if (current !== undefined) {
       this.coalescedCalls += 1;
       current.callers += 1;
-      return this.resultFor(current, options, callerSignal);
+      return this.resultFor(current, options, callerSignal, options?.timeoutMs);
     }
 
     this.executedFlights += 1;
@@ -255,6 +255,7 @@ export class SingleFlight {
     entry: FlightEntry<T>,
     options?: FlightOptions<T>,
     callerSignal?: AbortSignal,
+    waiterTimeoutMs?: number,
   ): Promise<FlightResult<T>> {
     const resultPromise = entry.promise.then((value) => {
       const coalescedCount = entry.callers;
@@ -265,11 +266,44 @@ export class SingleFlight {
       };
     });
 
-    if (callerSignal === undefined) {
-      return resultPromise;
+    const signalRaced = callerSignal === undefined
+      ? resultPromise
+      : raceWithAbort(resultPromise, callerSignal, getCallerAbortReason);
+
+    if (waiterTimeoutMs === undefined) {
+      return signalRaced;
     }
 
-    return raceWithAbort(resultPromise, callerSignal, getCallerAbortReason);
+    return new Promise<FlightResult<T>>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        reject(createTimeoutError());
+      }, waiterTimeoutMs);
+      unrefTimer(timer);
+
+      signalRaced.then(
+        (value) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   private installWindowTimer<T>(
