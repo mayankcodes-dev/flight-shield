@@ -39,6 +39,10 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
   readonly l2: CacheAdapter<T>;
   readonly l1TtlCapMs: number;
   private readonly onL2Error?: TieredCacheAdapterOptions<T>['onL2Error'];
+  /** Per-key count of `get()` calls currently awaiting `l2`; entries exist only while a read is in flight. */
+  private readonly readsInFlight = new Map<string, number>();
+  /** Per-key mutation counter used to detect `set()`/`delete()` racing an in-flight L2 read. */
+  private readonly mutationEpochs = new Map<string, number>();
 
   constructor(options: TieredCacheAdapterOptions<T>) {
     validateNonNegativeDuration('l1TtlCapMs', options.l1TtlCapMs);
@@ -54,32 +58,83 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
       return l1Hit;
     }
 
-    let l2Hit: ShieldEnvelope<T> | null | undefined;
+    const epochAtStart = this.beginRead(key);
+
     try {
-      l2Hit = await this.l2.get(key);
-    } catch (error) {
-      if (this.onL2Error === undefined) {
-        throw error;
+      let l2Hit: ShieldEnvelope<T> | null | undefined;
+      try {
+        l2Hit = await this.l2.get(key);
+      } catch (error) {
+        if (this.onL2Error === undefined) {
+          throw error;
+        }
+        await this.reportL2Error(error, 'get', key);
+        return undefined;
       }
-      await this.reportL2Error(error, 'get', key);
-      return undefined;
-    }
 
-    if (l2Hit === null || l2Hit === undefined) {
-      return undefined;
-    }
+      if (l2Hit === null || l2Hit === undefined) {
+        return undefined;
+      }
 
-    const remainingStaleMs = l2Hit.staleExpiry - Date.now();
-    const backfillPxMs = Math.min(remainingStaleMs, this.l1TtlCapMs);
-    if (remainingStaleMs > 0 && backfillPxMs > 0) {
-      await this.l1.set(key, l2Hit, backfillPxMs);
-    }
+      // A set()/delete() that ran while the L2 read was pending makes this
+      // envelope stale: writing it into L1 would overwrite fresher state or
+      // resurrect a deleted entry.
+      if (this.epochChanged(key, epochAtStart)) {
+        return l2Hit;
+      }
 
-    return l2Hit;
+      const remainingStaleMs = l2Hit.staleExpiry - Date.now();
+      const backfillPxMs = Math.min(remainingStaleMs, this.l1TtlCapMs);
+      if (remainingStaleMs > 0 && backfillPxMs > 0) {
+        try {
+          await this.l1.set(key, l2Hit, backfillPxMs);
+        } catch {
+          // Backfill is best-effort: a failing L1 write must not discard a healthy L2 hit.
+        }
+      }
+
+      return l2Hit;
+    } finally {
+      this.endRead(key);
+    }
+  }
+
+  /** Registers an in-flight L2 read and returns the mutation epoch it must be compared against. */
+  private beginRead(key: string): number {
+    this.readsInFlight.set(key, (this.readsInFlight.get(key) ?? 0) + 1);
+    return this.mutationEpochs.get(key) ?? 0;
+  }
+
+  /**
+   * Unregisters an in-flight read. The epoch entry is dropped with the last
+   * reader, so tracking stays bounded by concurrent reads rather than by keys.
+   */
+  private endRead(key: string): void {
+    const remaining = (this.readsInFlight.get(key) ?? 1) - 1;
+    if (remaining > 0) {
+      this.readsInFlight.set(key, remaining);
+      return;
+    }
+    this.readsInFlight.delete(key);
+    this.mutationEpochs.delete(key);
+  }
+
+  private epochChanged(key: string, epochAtStart: number): boolean {
+    const current = this.mutationEpochs.get(key);
+    return current !== undefined && current !== epochAtStart;
+  }
+
+  private markMutated(key: string): void {
+    // Without an in-flight read there is nothing to invalidate, so no entry is
+    // created and the map cannot grow with write-only traffic.
+    if (this.readsInFlight.has(key)) {
+      this.mutationEpochs.set(key, (this.mutationEpochs.get(key) ?? 0) + 1);
+    }
   }
 
   async set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): Promise<void> {
     validateNonNegativeDuration('pxMs', pxMs);
+    this.markMutated(key);
 
     if (pxMs === 0) {
       await this.delete(key);
@@ -102,6 +157,7 @@ export class TieredCacheAdapter<T> implements CacheAdapter<T> {
   }
 
   async delete(key: string): Promise<void> {
+    this.markMutated(key);
     await this.l1.delete(key);
 
     try {

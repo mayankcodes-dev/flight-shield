@@ -134,4 +134,101 @@ describe('TieredCacheAdapter', () => {
     expect(onL2Error).toHaveBeenCalledTimes(3);
     expect(onL2Error.mock.calls.map((c) => c[1])).toEqual(['get', 'set', 'delete']);
   });
+
+  it('returns the L2 hit when the L1 backfill write throws', async () => {
+    const l2 = new MemoryCacheAdapter<string>();
+    const env = makeEnvelope('from-l2', 1_000, 5_000);
+    l2.set('k', env, 5_000);
+
+    const l1: CacheAdapter<string> = {
+      get: () => undefined,
+      set() {
+        throw new RangeError('boom sizeOf');
+      },
+      delete() {},
+    };
+    await expect(new TieredCacheAdapter({ l1, l2 }).get('k')).resolves.toEqual(env);
+
+    // A rejected async L1 write must fail open the same way.
+    const asyncL1: CacheAdapter<string> = {
+      get: async () => undefined,
+      set: async () => {
+        throw new RangeError('boom sizeOf');
+      },
+      delete: async () => {},
+    };
+    await expect(new TieredCacheAdapter({ l1: asyncL1, l2 }).get('k')).resolves.toEqual(env);
+  });
+
+  it('skips the L1 backfill when set() mutates the key during the L2 read', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    const staleEnv = makeEnvelope('stale-v1', 1_000, 5_000);
+    let resolveL2Get!: () => void;
+    let l2Started!: () => void;
+    const started = new Promise<void>((resolve) => {
+      l2Started = resolve;
+    });
+    const l2: CacheAdapter<string> = {
+      get: () => {
+        l2Started();
+        return new Promise((resolve) => {
+          resolveL2Get = () => resolve(staleEnv);
+        });
+      },
+      set: async () => {},
+      delete: async () => {},
+    };
+
+    const tiered = new TieredCacheAdapter({ l1, l2 });
+    const pendingRead = tiered.get('k');
+    await started;
+
+    const freshEnv = makeEnvelope('fresh-v2', 1_000, 5_000);
+    await tiered.set('k', freshEnv, 5_000);
+    resolveL2Get();
+
+    await expect(pendingRead).resolves.toEqual(staleEnv);
+    expect((await l1.get('k'))?.value).toBe('fresh-v2');
+  });
+
+  it('skips the L1 backfill when delete() runs during the L2 read', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    let resolveL2Get!: () => void;
+    let l2Started!: () => void;
+    const started = new Promise<void>((resolve) => {
+      l2Started = resolve;
+    });
+    const l2: CacheAdapter<string> = {
+      get: () => {
+        l2Started();
+        return new Promise((resolve) => {
+          resolveL2Get = () => resolve(makeEnvelope('resurrected', 1_000, 5_000));
+        });
+      },
+      set: async () => {},
+      delete: async () => {},
+    };
+
+    const tiered = new TieredCacheAdapter({ l1, l2 });
+    const pendingRead = tiered.get('k');
+    await started;
+    await tiered.delete('k');
+    resolveL2Get();
+    await pendingRead;
+
+    expect(await l1.get('k')).toBeUndefined();
+  });
+
+  it('backfills normally when no mutation races the L2 read', async () => {
+    const l1 = new MemoryCacheAdapter<string>();
+    const env = makeEnvelope('from-l2', 1_000, 5_000);
+    const l2 = new MemoryCacheAdapter<string>();
+    l2.set('k', env, 5_000);
+
+    const tiered = new TieredCacheAdapter({ l1, l2 });
+    await tiered.set('other', makeEnvelope('x'), 5_000);
+
+    await expect(tiered.get('k')).resolves.toEqual(env);
+    expect((await l1.get('k'))?.value).toBe('from-l2');
+  });
 });
