@@ -811,3 +811,88 @@ npm run bench:pool       # build + bounded DB pool contention benchmark
 ## License
 
 [MIT](./LICENSE) — see [CHANGELOG](./CHANGELOG.md), [Contributing](./CONTRIBUTING.md), [Code of Conduct](./CODE_OF_CONDUCT.md), and [Security](./SECURITY.md).
+
+### Custom `CacheAdapter` recipes: Valkey, Cloudflare KV, Deno KV
+
+These adapters use the same three-method `CacheAdapter<T>` contract. Always persist entries using `pxMs` (`ttlMs + staleTtlMs`), not `envelope.expiry`.
+
+#### Valkey
+
+Valkey is Redis-protocol compatible and can use the existing `createRedisAdapter()` without adding a new adapter or runtime dependency. For an `iovalkey` client compatible with the ioredis API:
+
+```ts
+import Valkey from "iovalkey";
+import { StampedeShield, createRedisAdapter } from "flight-shield";
+
+const valkey = new Valkey();
+const shield = new StampedeShield(
+  createRedisAdapter(valkey, { prefix: "app:", mode: "ioredis" }),
+);
+```
+
+If your client is automatically detected, the explicit `mode` can be omitted. Check your client's API compatibility before using this recipe.
+
+#### Cloudflare KV (`KVNamespace`)
+
+```ts
+import type { CacheAdapter } from "flight-shield";
+
+interface ShieldEnvelope<T> {
+  value: T;
+  deltaMs: number;
+  expiry: number;
+  staleExpiry: number;
+}
+
+function createCloudflareKVAdapter<T>(kv: KVNamespace): CacheAdapter<T> {
+  return {
+    async get(key) {
+      return (await kv.get<ShieldEnvelope<T>>(key, "json")) ?? undefined;
+    },
+    async set(key, envelope, pxMs) {
+      if (!Number.isFinite(pxMs) || pxMs <= 0) return this.delete(key);
+      await kv.put(key, JSON.stringify(envelope), {
+        expirationTtl: Math.max(60, Math.ceil(pxMs / 1000)),
+      });
+    },
+    async delete(key) {
+      await kv.delete(key);
+    },
+  };
+}
+```
+
+**Important:** Cloudflare KV's `expirationTtl` is measured in seconds and has a 60-second minimum. KV is eventually consistent, so a recently written or deleted value may not be immediately visible everywhere. `StampedeShield` checks `envelope.expiry` and `envelope.staleExpiry` in milliseconds; use `waitUntil` to keep background refreshes alive in Workers.
+
+#### Deno KV (`Deno.openKv()`)
+
+```ts
+import type { CacheAdapter } from "flight-shield";
+
+interface ShieldEnvelope<T> {
+  value: T;
+  deltaMs: number;
+  expiry: number;
+  staleExpiry: number;
+}
+
+function createDenoKVAdapter<T>(
+  kv: Deno.Kv,
+  prefix = "flight-shield",
+): CacheAdapter<T> {
+  return {
+    async get(key) {
+      return (await kv.get<ShieldEnvelope<T>>([prefix, key])).value ?? undefined;
+    },
+    async set(key, envelope, pxMs) {
+      if (!Number.isFinite(pxMs) || pxMs <= 0) return this.delete(key);
+      await kv.set([prefix, key], envelope, { expireIn: Math.ceil(pxMs) });
+    },
+    async delete(key) {
+      await kv.delete([prefix, key]);
+    },
+  };
+}
+```
+
+Both custom adapters preserve the full stale-serving window by using `pxMs`. Non-positive or invalid TTL values delete the entry instead of persisting it.
