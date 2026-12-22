@@ -12,16 +12,16 @@ import {
  */
 export interface FlightOptions<T> {
   /** Maximum duration in milliseconds before aborting the flight via `AbortSignal` and rejecting waiters. */
-  timeoutMs?: number;
+  timeoutMs?: number | undefined;
   /** Clone resolved values per caller (`true` uses `structuredClone` with JSON/identity fallback; or supply a custom cloner). */
-  clone?: boolean | ((val: T) => T);
+  clone?: boolean | ((val: T) => T) | undefined;
   /** Maximum coalesce window in milliseconds before evicting the key so new callers start a fresh flight. */
-  maxFlightWindowMs?: number;
+  maxFlightWindowMs?: number | undefined;
   /**
    * Optional per-caller `AbortSignal`. When this signal aborts, only this caller's
    * returned Promise rejects — the shared upstream flight continues for remaining callers.
    */
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -55,9 +55,9 @@ interface FlightEntry<T> {
   signal: AbortSignal;
   promise: Promise<T>;
   callers: number;
-  timer?: ReturnType<typeof setTimeout>;
-  timeoutTimer?: ReturnType<typeof setTimeout>;
-  abortListener?: () => void;
+  timer?: ReturnType<typeof setTimeout> | undefined;
+  timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
+  abortListener?: (() => void) | undefined;
 }
 
 const DEFAULT_SINGLETON_KEY = Symbol.for('flight-shield.default');

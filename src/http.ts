@@ -19,47 +19,47 @@ export interface CachedResponseSnapshot {
 export interface HttpShieldBaseOptions<T>
   extends Omit<ShieldOptions<T>, 'signal'> {
   /** Response header name reporting cache status. @default 'X-Cache' */
-  headerName?: string;
+  headerName?: string | undefined;
   /**
    * Emit diagnostic headers (`X-Cache-Revalidated`, `X-Flight-Shared`,
    * `X-Flight-Coalesced`, `X-Cache-Error`) alongside `X-Cache`.
    * @default false
    */
-  debugHeaders?: boolean;
+  debugHeaders?: boolean | undefined;
   /** HTTP methods eligible for coalescing and caching. @default ['GET', 'HEAD'] */
-  methods?: readonly string[];
+  methods?: readonly string[] | undefined;
 }
 
 /** Options for Web Standard `Request`/`Response` and Hono wrappers. */
 export interface WebShieldOptions
   extends HttpShieldBaseOptions<CachedResponseSnapshot> {
   /** Cache key string or resolver derived from the incoming Web `Request`. Defaults to `defaultHttpKey`. */
-  key?: string | ((request: Request) => string);
+  key?: string | ((request: Request) => string) | undefined;
   /**
    * Predicate deciding whether a `Response` may be stored in cache.
    * Defaults to caching `2xx` responses without `Cache-Control: no-store` or `private`.
    */
-  shouldCacheResponse?: (response: Response) => boolean;
+  shouldCacheResponse?: ((response: Response) => boolean) | undefined;
   /**
    * Lowercase header names stripped before storing cached snapshots.
    * @default ['set-cookie', 'set-cookie2']
    */
-  stripHeaders?: readonly string[];
+  stripHeaders?: readonly string[] | undefined;
 }
 
 /** Minimal structural type for Express/Connect requests (zero dependency on `express`). */
 export interface ExpressRequestLike {
-  method?: string;
-  originalUrl?: string;
-  url?: string;
-  headers?: Record<string, string | string[] | undefined>;
-  signal?: AbortSignal;
+  method?: string | undefined;
+  originalUrl?: string | undefined;
+  url?: string | undefined;
+  headers?: Record<string, string | string[] | undefined> | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 /** Minimal structural type for Express/Connect responses (zero dependency on `express`). */
 export interface ExpressResponseLike {
-  writableEnded?: boolean;
-  statusCode?: number;
+  writableEnded?: boolean | undefined;
+  statusCode?: number | undefined;
   setHeader(name: string, value: string): unknown;
   status?(code: number): ExpressResponseLike;
   json?(body: unknown): unknown;
@@ -76,31 +76,31 @@ export type ExpressNextLike = (error?: unknown) => void;
 export interface ExpressShieldOptions<Req extends ExpressRequestLike, T>
   extends HttpShieldBaseOptions<T> {
   /** Cache key string or resolver. Defaults to method + canonical path/query. */
-  key?: string | ((req: Req) => string);
+  key?: string | ((req: Req) => string) | undefined;
   /** Status code sent on resolved JSON responses. @default 200 */
-  statusCode?: number;
+  statusCode?: number | undefined;
 }
 
 /** Minimal structural type for Fastify requests (zero dependency on `fastify`). */
 export interface FastifyRequestLike {
-  method?: string;
-  url?: string;
+  method?: string | undefined;
+  url?: string | undefined;
   raw?: {
-    url?: string;
-    headers?: Record<string, string | string[] | undefined>;
+    url?: string | undefined;
+    headers?: Record<string, string | string[] | undefined> | undefined;
     on?(event: 'close', listener: () => void): unknown;
     off?(event: 'close', listener: () => void): unknown;
     removeListener?(event: 'close', listener: () => void): unknown;
   };
-  headers?: Record<string, string | string[] | undefined>;
-  signal?: AbortSignal;
+  headers?: Record<string, string | string[] | undefined> | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 /** Minimal structural type for Fastify replies (zero dependency on `fastify`). */
 export interface FastifyReplyLike {
   header(name: string, value: string): unknown;
   raw?: {
-    writableEnded?: boolean;
+    writableEnded?: boolean | undefined;
     on?(event: 'close' | 'finish', listener: () => void): unknown;
     off?(event: 'close' | 'finish', listener: () => void): unknown;
     removeListener?(event: 'close' | 'finish', listener: () => void): unknown;
@@ -111,14 +111,14 @@ export interface FastifyReplyLike {
 export interface FastifyShieldOptions<Req extends FastifyRequestLike, T>
   extends HttpShieldBaseOptions<T> {
   /** Cache key string or resolver. Defaults to method + canonical path/query. */
-  key?: string | ((req: Req) => string);
+  key?: string | ((req: Req) => string) | undefined;
 }
 
 /** Minimal structural type for Hono `Context` (zero dependency on `hono`). */
 export interface HonoContextLike {
   req: { raw: Request };
   res: Response;
-  executionCtx?: { waitUntil?(promise: Promise<unknown>): void };
+  executionCtx?: { waitUntil?(promise: Promise<unknown>): void } | undefined;
 }
 
 /** Hono-compatible middleware signature. */
@@ -434,7 +434,7 @@ function resolveRequestKey<Req>(
 
 function attachCloseAbort(
   emitter: {
-    writableEnded?: boolean;
+    writableEnded?: boolean | undefined;
     on?(event: 'close' | 'finish', listener: () => void): unknown;
     off?(event: 'close' | 'finish', listener: () => void): unknown;
     removeListener?(event: 'close' | 'finish', listener: () => void): unknown;

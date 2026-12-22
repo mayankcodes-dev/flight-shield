@@ -3,7 +3,7 @@ import { createRedisAdapter, StampedeShield } from '../../src/index.js';
 
 describe('createRedisAdapter', () => {
   it('auto-detects node-redis clients and preserves pxMs = ttlMs + staleTtlMs', async () => {
-    const store = new Map<string, { value: string; px?: number }>();
+    const store = new Map<string, { value: string; px?: number | undefined }>();
     const nodeRedisMock = {
       isOpen: true,
       async get(key: string) {
@@ -67,12 +67,12 @@ describe('createRedisAdapter', () => {
   });
 
   it('supports upstash mode (pre-parsed objects and lowercase px) and deletes when pxMs <= 0 or NaN', async () => {
-    const store = new Map<string, { value: unknown; px?: number }>();
+    const store = new Map<string, { value: unknown; px?: number | undefined }>();
     const upstashMock = {
       async get<T>(key: string): Promise<T | null> {
         return (store.get(key)?.value as T) ?? null;
       },
-      async set(key: string, value: unknown, options?: { px?: number }) {
+      async set(key: string, value: unknown, options?: { px?: number | undefined }) {
         store.set(key, { value: JSON.parse(String(value)), px: options?.px });
         return 'OK';
       },

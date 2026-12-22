@@ -224,7 +224,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
             return;
           }
 
-          const request = new Request(new URL(req.url ?? '/', baseUrl), { method: req.method });
+          const request = new Request(new URL(req.url ?? '/', baseUrl), { method: req.method ?? 'GET' });
           let response: Response;
           if (adapter === 'web') {
             response = await web(request);
@@ -289,7 +289,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
         }
       });
       const request = new Request(`http://127.0.0.1${req.url ?? '/'}`, {
-        method: req.method,
+        method: req.method ?? 'GET',
         signal: caller.signal,
       });
       handler(request).then(

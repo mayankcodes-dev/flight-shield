@@ -717,7 +717,7 @@ describe('flight-shield/http unit tests', () => {
     const honoMw = withHonoShield(honoShield, { ttlMs: 60_000, beta: 0 });
     const runHono = async (headers?: Record<string, string>) => {
       const ctx: HonoContextLike = {
-        req: { raw: new Request('https://hono.dev/file', { headers }) },
+        req: { raw: new Request('https://hono.dev/file', headers ? { headers } : undefined) },
         res: new Response('placeholder', { status: 200 }),
       };
       await honoMw(ctx, async () => {

@@ -11,29 +11,29 @@ import {
  */
 export interface BatchOptions<K> {
   /** Flush immediately once this many unique keys are queued. @default 50 */
-  maxBatchSize?: number;
+  maxBatchSize?: number | undefined;
   /** Maximum number of unsettled batchFn calls. Excess batches wait in FIFO order. @default unbounded */
-  maxConcurrentBatches?: number;
+  maxConcurrentBatches?: number | undefined;
   /** Maximum milliseconds to accumulate keys before flushing. @default 10 */
-  maxWindowMs?: number;
+  maxWindowMs?: number | undefined;
   /** Deterministic key serializer used to deduplicate keys and match `Map` responses. @default serializeKey */
-  keySerializer?: (key: K) => string;
+  keySerializer?: ((key: K) => string) | undefined;
   /** Maximum duration in milliseconds before aborting `batchFn` via `AbortSignal`. */
-  timeoutMs?: number;
+  timeoutMs?: number | undefined;
   /**
    * When `true`, duplicate keys requested while an earlier batch carrying that
    * key is still waiting or executing share the in-flight entry instead of
    * issuing a redundant `batchFn` call (SingleFlight-style in-flight coalescing).
    * @default false
    */
-  coalesceInFlight?: boolean;
+  coalesceInFlight?: boolean | undefined;
   /**
    * Optional target latency SLO in milliseconds enabling Clipper-style AIMD
    * adaptive batch sizing (Crankshaw et al., USENIX NSDI 2017):
    * increases the effective batch cap by `+1` when a full batch finishes within
    * `targetLatencyMs`, and halves it on latency overshoot (clamped to `[1, maxBatchSize]`).
    */
-  targetLatencyMs?: number;
+  targetLatencyMs?: number | undefined;
 }
 
 type BatchValue<V> = V | Error;
@@ -97,14 +97,14 @@ export class BatchFlight<K, V> {
   private readonly waiting: PendingKey<K, V>[][] = [];
   private active = 0;
   private readonly maxWindowMs: number;
-  private readonly timeoutMs?: number;
+  private readonly timeoutMs?: number | undefined;
   private readonly keySerializer: (key: K) => string;
   private readonly coalesceInFlight: boolean;
-  private readonly targetLatencyMs?: number;
+  private readonly targetLatencyMs?: number | undefined;
   private currentMaxBatchSize: number;
   private readonly pending = new Map<string, PendingKey<K, V>>();
   private readonly inFlight = new Map<string, PendingKey<K, V>>();
-  private flushTimer?: ReturnType<typeof setTimeout>;
+  private flushTimer?: ReturnType<typeof setTimeout> | undefined;
 
   constructor(batchFn: BatchLoader<K, V>, options: BatchOptions<K> = {}) {
     this.batchFn = batchFn;

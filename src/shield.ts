@@ -75,18 +75,18 @@ export type EvictionPolicy = 'lru' | 'sieve' | 's3-fifo';
  */
 export interface MemoryCacheAdapterOptions<T> {
   /** Maximum number of cached entries (positive safe integer). @default 1_000 */
-  maxEntries?: number;
+  maxEntries?: number | undefined;
   /**
    * Optional byte-budget ceiling across all cached entries (positive safe integer).
    * When set, evicted entries follow `evictionPolicy` until `byteSize <= maxBytes`,
    * and single entries exceeding `maxBytes` are skipped cleanly.
    */
-  maxBytes?: number;
+  maxBytes?: number | undefined;
   /**
    * Optional custom byte-size estimator per cached value and key.
    * Defaults to a zero-dependency UTF-8 / structured-value size estimator.
    */
-  sizeOf?: (value: T, key: string) => number;
+  sizeOf?: ((value: T, key: string) => number) | undefined;
   /**
    * Eviction algorithm when `maxEntries` or `maxBytes` is exceeded:
    * - `'lru'` (default): strict least-recently-used via `Map` insertion order.
@@ -98,7 +98,7 @@ export interface MemoryCacheAdapterOptions<T> {
    *   demotion of one-hit wonders and ghost-guided admission.
    * @default 'lru'
    */
-  evictionPolicy?: EvictionPolicy;
+  evictionPolicy?: EvictionPolicy | undefined;
 }
 
 /**
@@ -132,26 +132,26 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    *
    * @default 60_000
    */
-  ttlMs?: number | ((value: T) => number);
+  ttlMs?: number | ((value: T) => number) | undefined;
 
   /** How long (ms) a stale value may still be served while a background
    *  refresh is running.  Set to `0` to disable stale-while-revalidate.
    * @default 0
    */
-  staleTtlMs?: number;
+  staleTtlMs?: number | undefined;
 
   /**
    * XFetch early-expiry aggressiveness.  Higher values trigger background
    * refreshes earlier (before the TTL expires).  `0` disables early refresh.
    * @default 1
    */
-  beta?: number;
+  beta?: number | undefined;
 
   /**
    * Called when a background (stale-while-revalidate) refresh fails.
    * If omitted, errors are silently swallowed so callers still receive stale data.
    */
-  onBackgroundError?: (error: unknown, key: string) => void | Promise<void>;
+  onBackgroundError?: ((error: unknown, key: string) => void | Promise<void>) | undefined;
 
   /**
    * Fail-open error hook invoked when `cache.get()`, `cache.set()`, or `cache.delete()`
@@ -161,11 +161,11 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    * through `SingleFlight`) and cache write failures return the loaded value instead of
    * crashing the request.
    */
-  onCacheError?: (
+  onCacheError?: ((
     error: unknown,
     operation: CacheOperation,
     key: string,
-  ) => void | Promise<void>;
+  ) => void | Promise<void>) | undefined;
 
   /**
    * Predicate called **after** the loader resolves.  Return `false` to skip
@@ -178,7 +178,7 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    * When `false` is returned the value is still returned to the caller — it
    * just never enters the cache, so the next call will invoke the loader again.
    */
-  shouldCache?: (value: T) => boolean;
+  shouldCache?: ((value: T) => boolean) | undefined;
 
   /**
    * Optional soft latency budget (ms) for stale entries (`expiry <= now < staleExpiry`).
@@ -192,7 +192,7 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    *
    * Hard `timeoutMs` continues to control the loader's upstream `AbortSignal`.
    */
-  softTimeoutMs?: number;
+  softTimeoutMs?: number | undefined;
 
   /**
    * Serverless / edge-runtime hook.  Pass the platform's `waitUntil` function
@@ -209,7 +209,7 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    * shield.getOrSet(key, loader, { waitUntil: ctx.waitUntil.bind(ctx) });
    * ```
    */
-  waitUntil?: (promise: Promise<unknown>) => void;
+  waitUntil?: ((promise: Promise<unknown>) => void) | undefined;
 }
 
 interface MemoryEntry<T> {
@@ -228,15 +228,15 @@ interface NormalizedShieldOptions<T> {
   ttlMs: number | ((value: T) => number);
   staleTtlMs: number;
   beta: number;
-  softTimeoutMs?: number;
-  timeoutMs?: number;
-  maxFlightWindowMs?: number;
-  signal?: AbortSignal;
-  clone?: ShieldOptions<T>['clone'];
-  onBackgroundError?: ShieldOptions<T>['onBackgroundError'];
-  onCacheError?: ShieldOptions<T>['onCacheError'];
-  shouldCache?: ShieldOptions<T>['shouldCache'];
-  waitUntil?: ShieldOptions<T>['waitUntil'];
+  softTimeoutMs?: number | undefined;
+  timeoutMs?: number | undefined;
+  maxFlightWindowMs?: number | undefined;
+  signal?: AbortSignal | undefined;
+  clone?: ShieldOptions<T>['clone'] | undefined;
+  onBackgroundError?: ShieldOptions<T>['onBackgroundError'] | undefined;
+  onCacheError?: ShieldOptions<T>['onCacheError'] | undefined;
+  shouldCache?: ShieldOptions<T>['shouldCache'] | undefined;
+  waitUntil?: ShieldOptions<T>['waitUntil'] | undefined;
 }
 
 interface InflightLoadState {
@@ -439,7 +439,7 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
   readonly evictionPolicy: EvictionPolicy;
   private readonly isSieve: boolean;
   private readonly isS3Fifo: boolean;
-  private readonly sizeOf?: (value: T, key: string) => number;
+  private readonly sizeOf?: ((value: T, key: string) => number) | undefined;
   private readonly entries = new Map<string, MemoryEntry<T>>();
   private currentBytes = 0;
   private minExpiresAt = Number.POSITIVE_INFINITY;
@@ -1336,7 +1336,7 @@ export class StampedeShield<T> {
     key: string,
     loader: ShieldLoader<T>,
     options: NormalizedShieldOptions<T>,
-  ): { initiated: boolean; promise?: Promise<LoadOutcome<T>> } {
+  ): { initiated: boolean; promise?: Promise<LoadOutcome<T>> | undefined } {
     if (this.backgroundRefreshes.has(key)) {
       return {
         initiated: false,
