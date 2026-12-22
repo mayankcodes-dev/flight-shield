@@ -150,4 +150,56 @@ describe('serializeKey', () => {
       serializeKey(new Uint8Array([1, 2]).buffer),
     );
   });
+
+  it('regression #48: distinguishes Error subclasses by name, message, cause, and custom fields', () => {
+    expect(serializeKey(new Error('timeout'))).not.toBe(
+      serializeKey(new TypeError('unauthorized')),
+    );
+    expect(serializeKey(new Error('timeout'))).not.toBe(
+      serializeKey(new Error('timeout', { cause: new Error('inner') })),
+    );
+    expect(serializeKey(new Error('outer', { cause: new Error('a') }))).not.toBe(
+      serializeKey(new Error('outer', { cause: new Error('b') })),
+    );
+
+    const withCode = Object.assign(new Error('denied'), { code: 'E_AUTH' });
+    expect(serializeKey(withCode)).toContain('E_AUTH');
+    expect(serializeKey(withCode)).not.toBe(serializeKey(new Error('denied')));
+    expect(serializeKey(new Error('timeout'))).toBe(serializeKey(new Error('timeout')));
+  });
+
+  it('regression #48: distinguishes DataView and typed-array contents, offsets, and view types', () => {
+    expect(serializeKey(new DataView(new Uint8Array([1, 2]).buffer))).not.toBe(
+      serializeKey(new DataView(new Uint8Array([9, 8]).buffer)),
+    );
+    expect(serializeKey(new DataView(new Uint8Array([1, 2]).buffer))).toContain('dataview:');
+    expect(serializeKey(new DataView(new Uint8Array([1, 2]).buffer))).toBe(
+      serializeKey(new DataView(new Uint8Array([1, 2]).buffer)),
+    );
+
+    const buffer = new Uint8Array([1, 2, 3, 4]).buffer;
+    expect(serializeKey(new Uint8Array(buffer, 0, 2))).not.toBe(
+      serializeKey(new Uint8Array(buffer, 2, 2)),
+    );
+    expect(serializeKey(new Uint8Array(buffer, 0, 2))).toContain('uint8array:[1,2]');
+    expect(serializeKey(new Uint8Array(buffer))).not.toBe(serializeKey(new Int32Array(buffer)));
+  });
+
+  it('regression #48: serializes Headers order-independently', () => {
+    expect(serializeKey(new Headers({ b: '2', a: '1' }))).toBe(
+      serializeKey(new Headers({ a: '1', b: '2' })),
+    );
+    expect(serializeKey(new Headers({ a: '1' }))).not.toBe(
+      serializeKey(new Headers({ b: '2' })),
+    );
+    expect(serializeKey(new Headers({ a: '1' }))).toContain('headers:');
+  });
+
+  it('regression #48: distinguishes boxed primitives by their value', () => {
+    expect(serializeKey(new Number(1))).not.toBe(serializeKey(new Number(2)));
+    expect(serializeKey(new String('a'))).not.toBe(serializeKey(new String('b')));
+    expect(serializeKey(new Boolean(true))).not.toBe(serializeKey(new Boolean(false)));
+    expect(serializeKey(new Number(1))).toBe(serializeKey(new Number(1)));
+    expect(serializeKey(new Number(1))).toContain('boxed:number:1');
+  });
 });

@@ -88,6 +88,11 @@ function serializeObject(
     return `array:[${values.join(',')}]`;
   }
 
+  if (value instanceof Error) {
+    const cause = serialize(value.cause, context);
+    return `error:{name:${quote(value.name)},message:${quote(value.message)},cause:${cause},properties:{${serializeEnumerableProperties(value, context)}}}`;
+  }
+
   if (value instanceof Date) {
     const time = value.getTime();
     return Number.isNaN(time)
@@ -112,9 +117,34 @@ function serializeObject(
     return `urlsearchparams:${quote(new URLSearchParams(sorted).toString())}`;
   }
 
+  if (typeof Headers !== 'undefined' && value instanceof Headers) {
+    const entries = Array.from(value.entries()).sort((left, right) =>
+      left[0] === right[0]
+        ? compareSerialized(left[1], right[1])
+        : compareSerialized(left[0], right[0]),
+    );
+    return `headers:{${entries
+      .map(([name, entryValue]) => `${quote(name)}=>${quote(entryValue)}`)
+      .join(',')}}`;
+  }
+
   if (value instanceof ArrayBuffer) {
     const bytes = new Uint8Array(value);
     return `arraybuffer:[${Array.from(bytes).join(',')}]`;
+  }
+
+  if (ArrayBuffer.isView(value)) {
+    const tag = Object.prototype.toString.call(value).slice(8, -1).toLowerCase();
+    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return `${tag}:[${Array.from(bytes).join(',')}]`;
+  }
+
+  if (
+    value instanceof Number ||
+    value instanceof String ||
+    value instanceof Boolean
+  ) {
+    return `boxed:${serialize(value.valueOf(), context)}`;
   }
 
   if (value instanceof Map) {
