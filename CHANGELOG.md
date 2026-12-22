@@ -35,12 +35,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`MemoryCacheAdapter` exception safety & `Map`/`Set` sizing ([#37](https://github.com/mayankcodes-dev/flight-shield/pull/37), closes [#31](https://github.com/mayankcodes-dev/flight-shield/issues/31)):** Measure entry bytes before deleting any previous entry on overwrite; recursively measure `Map`/`Set` bytes with cycle detection instead of collapsing them to `'{}'` (2 bytes).
 - **`serializeKey()` collision fix ([#37](https://github.com/mayankcodes-dev/flight-shield/pull/37), closes [#32](https://github.com/mayankcodes-dev/flight-shield/issues/32)):** Add deterministic type-tagged serialization for `URL`, `URLSearchParams` (order-independent), and `ArrayBuffer`.
 
-### Performance
-
-- **Zero-allocation pure-JS byte sizing & sync fresh-hit fast paths:**
-  - Replaced `JSON.stringify` allocations in `MemoryCacheAdapter` byte sizing with recursive cycle-safe object/array walking and runtime-safe `globalThis.Buffer.byteLength` acceleration (zero `node:*` imports; pure-JS UTF-8 fallback retained for Edge/Workers). OOM survival benchmark (`1,000 × 250 KiB`) improved from `1,184.6 ms` to `454.2 ms` (**2.61× faster**).
-  - Added synchronous L1 fresh-hit fast paths in `StampedeShield.getOrSet()` / `getOrSetWithMeta()` and `TieredCacheAdapter.get()`, skipping `async` microtask hops, `normalized` option allocations, and `Math.random()`/`Math.log()` when `beta === 0`. Tiered L1 + Redis L2 hot reads jumped from `1,117,980` to `1,898,326 ops/s` (**1.70× faster**, **4.61× faster** than `bentocache`).
-
 ### Universal Runtime CI, Benchmarks & Examples
 
 - **Real-world benchmark suite (`benchmarks/real-world/`):** Added 4 real-infrastructure benchmarks with measured results and SVG visualization (`stampede-chaos-chart.svg`): (1) real PostgreSQL 18.7 + Redis 7.0 + HTTP spike, `redis.del()` vs `softPurge()` cliff, and live TCP chaos outage (`0%` vs `50.34%` HTTP 5xx), (2) V8 `--max-old-space-size=128` OOM survival (`MemoryCacheAdapter` survives vs unbounded `Map` exit 134), (3) fair head-to-head vs `async-cache-dedupe` v3.4.0 and `bentocache` v1.6.1 on identical infra, and (4) real PostgreSQL 18.7 N+1 fan-out (`500 -> 10` queries, `15.16x` faster wall-clock). Includes optional Docker Compose + `k6` configuration.
