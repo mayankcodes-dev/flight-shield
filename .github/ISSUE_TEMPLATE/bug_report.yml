@@ -8,6 +8,15 @@ body:
       value: |
         Thanks for reporting an issue in **flight-shield**. Please avoid opening public issues for security vulnerabilities (use Private Vulnerability Reporting instead).
 
+  - type: checkboxes
+    id: duplicates
+    attributes:
+      label: Duplicate check
+      description: Please check open and closed issues before submitting so effort isn't duplicated.
+      options:
+        - label: I searched existing open/closed issues and pull requests and confirmed this bug is not already tracked
+          required: true
+
   - type: dropdown
     id: primitive
     attributes:

@@ -4,10 +4,20 @@ Thank you for your interest in contributing.
 
 ## Before you open a PR
 
-1. **Open an issue first** for significant changes — bugs, features, API changes.
-   Small fixes (typos, docs) can go straight to a PR.
+1. **Check for duplicates first.** Search open/closed issues and open PRs (`is:pr is:open`) before filing a new issue or starting a fix.
+2. **Open an issue first** for significant changes — bugs, features, API changes. Small fixes (typos, docs) can go straight to a PR.
+3. **Check whether an issue is already active.** Before coding on an issue:
+   - Check the **Development** sidebar on the issue and search open PRs (`is:pr is:open #<number>`) to make sure nobody already opened a PR for it.
+   - Leave a brief comment on the issue (for example, `"Working on this — plan: ..."`) before starting work. If no draft or ready PR is linked within **48 hours** of commenting (or review feedback goes unaddressed for **7 days**), other contributors are free to pick it up.
+4. **Use a dedicated branch and link your issue.** Open PRs from a feature/fix branch on your fork (for example `fix/issue-46`), not your fork's `main` branch, and put `Closes #<number>` under **Related Issue** in the PR body.
+5. **One concern per PR.** Keep pull requests focused; it makes review faster.
 
-2. **One concern per PR.** Keep pull requests focused; it makes review faster.
+### Duplicate PR tie-breaker policy
+
+When concurrent PRs target the same issue, selection follows this order:
+
+1. **Correctness and edge-case coverage first** (strict TypeScript safety, regression tests covering edge cases, passing CI checks, and zero runtime dependencies).
+2. **Earliest complete PR wins** when two implementations are equally complete and valid (subsequent duplicate PRs are thanked and closed cleanly to avoid merge conflicts).
 
 ## Development setup
 

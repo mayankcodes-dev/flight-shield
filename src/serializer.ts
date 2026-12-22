@@ -18,11 +18,10 @@ function createSortKey(value: unknown): string {
   });
 }
 
-function serialize(value: unknown, context: SerializerContext): string {
+function serializePrimitive(value: unknown): string | undefined {
   if (value === null) {
     return 'null';
   }
-
   switch (typeof value) {
     case 'undefined':
       return 'undefined';
@@ -52,13 +51,20 @@ function serialize(value: unknown, context: SerializerContext): string {
         ? `symbol:${String(value)}`
         : `symbol:global:${quote(globalName)}`;
     }
-    case 'function':
-      return serializeObject(value, context, `function:${quote(value.name)}`);
-    case 'object':
-      return serializeObject(value, context);
     default:
-      return `unknown:${String(value)}`;
+      return undefined;
   }
+}
+
+function serialize(value: unknown, context: SerializerContext): string {
+  const primitive = serializePrimitive(value);
+  if (primitive !== undefined) {
+    return primitive;
+  }
+  if (typeof value === 'function') {
+    return serializeObject(value, context, `function:${quote(value.name)}`);
+  }
+  return serializeObject(value as object, context);
 }
 
 function serializeObject(
@@ -198,8 +204,30 @@ function isPlainObject(value: object): boolean {
 
 /**
  * Serializes a value into a deterministic, type-tagged cache key.
+ *
+ * @remarks
+ * Handles primitives (including `undefined`, `NaN`, `-0`, `±Infinity`, `bigint`,
+ * and `symbol`), plain objects with sorted keys, `Map`/`Set` with deterministic
+ * entry ordering, `Date`, `RegExp`, `URL`, `URLSearchParams`, `Headers`,
+ * `Error`, typed arrays, `ArrayBuffer`, sparse arrays, and circular references.
+ * Unreadable getters are serialized as `unreadable` rather than throwing.
+ *
+ * @param input - Any JavaScript value to convert into a stable cache key string.
+ * @returns A deterministic, type-tagged string suitable for use as a cache or
+ *   coalescing key.
+ *
+ * @example
+ * ```ts
+ * serializeKey({ b: 2, a: 1 }) === serializeKey({ a: 1, b: 2 }); // true
+ * serializeKey(1) !== serializeKey('1'); // true
+ * ```
  */
 export function serializeKey(input: unknown): string {
+  // Fast path: primitives never allocate cycle-tracking WeakMap state.
+  const primitive = serializePrimitive(input);
+  if (primitive !== undefined) {
+    return primitive;
+  }
   return serialize(input, {
     references: new WeakMap<object, number>(),
     nextReference: 0,

@@ -45,6 +45,14 @@ function fastifyReply(res: ServerResponse): FastifyReplyLike {
   };
 }
 
+function sendUnexpectedError(res: ServerResponse): void {
+  if (!res.writableEnded) {
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: 'Internal Server Error' }));
+  }
+}
+
 describe('integration: flight-shield/http over real loopback HTTP', () => {
   it('coalesces 25 concurrent HTTP GETs, sets X-Cache headers, soft-purges via PATCH, and survives Redis outage', async () => {
     const store = new Map<string, string>();
@@ -99,10 +107,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
         });
         return;
       }
-      handler(req, res, (err) => {
-        res.statusCode = 500;
-        res.end(String(err));
-      });
+      handler(req, res, () => sendUnexpectedError(res));
     });
 
     const baseUrl = await listen(server);
@@ -162,10 +167,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
       res.once('close', () => {
         if (!res.writableEnded) disconnected = true;
       });
-      handler(req, res, (err) => {
-        res.statusCode = 500;
-        res.end(String(err));
-      });
+      handler(req, res, () => sendUnexpectedError(res));
     });
 
     const baseUrl = await listen(server);
@@ -190,19 +192,24 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
   it.each(['web', 'hono', 'express', 'fastify'] as const)(
     'applies shared method and header defaults over HTTP with the %s adapter',
     async (adapter) => {
-      const http = createHttpShield(new StampedeShield<unknown>(), {
+      const options = {
         methods: ['PUT'],
         headerName: 'X-Route-Cache',
         debugHeaders: true,
         ttlMs: 30_000,
         beta: 0,
-      });
+      };
+      const http = createHttpShield(new StampedeShield<unknown>(), options);
+      const snapshotHttp = createHttpShield(
+        new StampedeShield<CachedResponseSnapshot>(),
+        options,
+      );
       let calls = 0;
       const load = () => ({ adapter, call: ++calls });
       const express = http.express(load);
       const fastify = http.fastify(load);
-      const web = http.web(() => Response.json(load(), { status: 201 }));
-      const hono = http.hono();
+      const web = snapshotHttp.web(() => Response.json(load(), { status: 201 }));
+      const hono = snapshotHttp.hono();
 
       // Use actual sockets, with just the reply/context surface each framework provides.
       const server = createServer((req, res) => {
@@ -217,7 +224,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
             return;
           }
 
-          const request = new Request(new URL(req.url ?? '/', baseUrl), { method: req.method });
+          const request = new Request(new URL(req.url ?? '/', baseUrl), { method: req.method ?? 'GET' });
           let response: Response;
           if (adapter === 'web') {
             response = await web(request);
@@ -282,7 +289,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
         }
       });
       const request = new Request(`http://127.0.0.1${req.url ?? '/'}`, {
-        method: req.method,
+        method: req.method ?? 'GET',
         signal: caller.signal,
       });
       handler(request).then(
@@ -291,12 +298,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
           response.headers.forEach((value, name) => res.setHeader(name, value));
           res.end(await response.text());
         },
-        (error: unknown) => {
-          if (!res.writableEnded) {
-            res.statusCode = 500;
-            res.end(String(error));
-          }
-        },
+        () => sendUnexpectedError(res),
       );
     });
 

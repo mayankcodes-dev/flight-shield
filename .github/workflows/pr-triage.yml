@@ -1,0 +1,183 @@
+name: PR Triage
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check duplicate PRs and linking hygiene
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr || pr.state !== 'open' || pr.user?.type === 'Bot') {
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const MARKER = '<!-- flight-shield:pr-triage -->';
+
+            function extractIssueRefs(title, body) {
+              const found = new Set();
+              const combined = `${title || ''}\n${body || ''}`;
+              const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const o = esc(owner);
+              const r = esc(repo);
+              const keywordPattern = new RegExp(
+                `(?:^|[\\s([,;])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|addresses)\\s*:?\\s*(?:https?:\\/\\/github\\.com\\/${o}\\/${r}\\/issues\\/|${o}\\/${r}#|#)(\\d+)\\b`,
+                'gi',
+              );
+              let match;
+              while ((match = keywordPattern.exec(combined)) !== null) {
+                found.add(Number(match[1]));
+              }
+
+              const relatedSection = /##\s*Related\s+Issue\b([\s\S]*?)(?:\n##\s|$)/i.exec(body || '');
+              if (relatedSection) {
+                const sectionRefPattern = /(?:#|\/issues\/)(\d+)\b/g;
+                while ((match = sectionRefPattern.exec(relatedSection[1])) !== null) {
+                  found.add(Number(match[1]));
+                }
+              }
+
+              const titlePattern = /#(\d+)\b/g;
+              while ((match = titlePattern.exec(title || '')) !== null) {
+                found.add(Number(match[1]));
+              }
+
+              return [...found].filter((n) => Number.isInteger(n) && n > 0).sort((a, b) => a - b);
+            }
+
+            const ownRawRefs = extractIssueRefs(pr.title, pr.body).filter((n) => n !== pr.number);
+            const validIssues = new Map();
+
+            for (const num of ownRawRefs) {
+              try {
+                const { data } = await github.rest.issues.get({
+                  owner,
+                  repo,
+                  issue_number: num,
+                });
+                if (!data.pull_request) {
+                  validIssues.set(num, data);
+                }
+              } catch {
+                // Ignore non-existent or inaccessible issue numbers.
+              }
+            }
+
+            const overlaps = new Map();
+            if (validIssues.size > 0) {
+              const openPrs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+
+              for (const other of openPrs) {
+                if (other.number === pr.number || other.user?.type === 'Bot') {
+                  continue;
+                }
+                const otherRefs = extractIssueRefs(other.title, other.body);
+                for (const num of otherRefs) {
+                  if (validIssues.has(num)) {
+                    const list = overlaps.get(num) ?? [];
+                    list.push(other);
+                    overlaps.set(num, list);
+                  }
+                }
+              }
+            }
+
+            const sections = [];
+
+            if (overlaps.size > 0) {
+              const lines = [
+                '### Possible duplicate PR detected',
+                'Another open PR already references the same issue:',
+                '',
+              ];
+              for (const [issueNum, prs] of overlaps.entries()) {
+                prs.sort((a, b) => a.created_at.localeCompare(b.created_at));
+                const listText = prs
+                  .map((p) => `#${p.number} by @${p.user?.login ?? 'unknown'}${p.draft ? ' (draft)' : ''}`)
+                  .join(', ');
+                lines.push(`- **Issue #${issueNum}**: already targeted by ${listText}`);
+              }
+              const repoUrl = pr.base?.repo?.html_url ?? `https://github.com/${owner}/${repo}`;
+              const baseRef = pr.base?.ref ?? 'main';
+              lines.push(
+                '',
+                `See our [duplicate PR tie-breaker policy](${repoUrl}/blob/${baseRef}/CONTRIBUTING.md#duplicate-pr-tie-breaker-policy) — if both implementations solve the same issue, completeness/edge-case coverage and the earlier complete PR take priority.`,
+              );
+              sections.push(lines.join('\n'));
+            }
+
+            const isForkMain = Boolean(
+              pr.head?.repo?.full_name &&
+                pr.base?.repo?.full_name &&
+                pr.head.repo.full_name !== pr.base.repo.full_name &&
+                pr.head.ref === 'main',
+            );
+            if (isForkMain) {
+              sections.push(
+                '- **Branch tip:** This PR was opened from your fork\'s `main` branch. For future PRs, creating a topic branch (e.g. `fix/issue-123`) makes rebasing onto upstream `main` much cleaner.',
+              );
+            }
+
+            const looksIssueBacked =
+              /^(fix|feat|perf|refactor|test)\b/i.test(pr.title ?? '') || !(pr.body ?? '').trim();
+            if (looksIssueBacked && ownRawRefs.length === 0) {
+              sections.push(
+                '- **Issue link reminder:** If this resolves an existing issue, please add `Closes #<number>` under **Related Issue** in the PR description so GitHub links it automatically and detects competing PRs early.',
+              );
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) => c.user?.type === 'Bot' && (c.body ?? '').includes(MARKER),
+            );
+
+            if (sections.length === 0) {
+              if (existing) {
+                await github.rest.issues.deleteComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                });
+              }
+              return;
+            }
+
+            const body = `${MARKER}\n${sections.join('\n\n')}`;
+            if (existing) {
+              if (existing.body !== body) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              }
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pr.number,
+                body,
+              });
+            }

@@ -3,6 +3,15 @@ description: Suggest a real-world improvement or integration recipe for flight-s
 title: '[Feature]: '
 labels: ['enhancement']
 body:
+  - type: checkboxes
+    id: duplicates
+    attributes:
+      label: Duplicate check
+      description: Please check existing open/closed issues and Roadmap milestones before opening a new request.
+      options:
+        - label: I searched existing open/closed issues and confirmed this feature is not already requested
+          required: true
+
   - type: textarea
     id: problem
     attributes:

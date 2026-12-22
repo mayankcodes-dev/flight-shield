@@ -90,8 +90,43 @@ try {
     const scanAfter2 = await getStats(statPool);
     batchedLatencies.sort((a, b) => a - b);
 
+    // 3. BatchFlight with SingleFlight-style in-flight coalescing (coalesceInFlight: true)
+    let coalescedQueries = 0;
+    let coalescedRowsFetched = 0;
+    const coalescedLoader = new BatchFlight(
+      async (ids) => {
+        coalescedQueries += 1;
+        const r = await pool.query(
+          'SELECT id, name, email, role, plan FROM bench_users WHERE id = ANY($1::int[])',
+          [ids],
+        );
+        coalescedRowsFetched += r.rows.length;
+        return new Map(r.rows.map((row) => [row.id, row]));
+      },
+      { maxBatchSize: 50, maxWindowMs: 10, maxConcurrentBatches: 4, coalesceInFlight: true },
+    );
+
+    const coalescedLatencies = [];
+    const scanBefore3 = await getStats(statPool);
+    const t2 = performance.now();
+    const coalescedRows = await Promise.all(
+      LOOKUP_IDS.map(async (id) => {
+        const s = performance.now();
+        const row = await coalescedLoader.load(id);
+        coalescedLatencies.push(performance.now() - s);
+        return row;
+      }),
+    );
+    const coalescedWallMs = performance.now() - t2;
+    await pool.query('SELECT 1');
+    await new Promise((r) => setTimeout(r, 600));
+    const scanAfter3 = await getStats(statPool);
+    coalescedLatencies.sort((a, b) => a - b);
+
     // Sanity check correctness: identical row count and matched IDs
-    const matched = unbatchedRows.every((row, idx) => row.id === batchedRows[idx].id);
+    const matched =
+      unbatchedRows.every((row, idx) => row.id === batchedRows[idx].id) &&
+      unbatchedRows.every((row, idx) => row.id === coalescedRows[idx].id);
     if (!matched) {
       throw new Error('BatchFlight returned mismatched rows vs unbatched SELECTs!');
     }
@@ -122,23 +157,36 @@ try {
           p50Ms: Number(percentile(batchedLatencies, 50).toFixed(2)),
           p95Ms: Number(percentile(batchedLatencies, 95).toFixed(2)),
           p99Ms: Number(percentile(batchedLatencies, 99).toFixed(2)),
-          wallMs: Number(batchedWallMs.toFixed(2)),
+          wallMs: Number(unbatchedWallMs > 0 ? batchedWallMs.toFixed(2) : '0'),
+        },
+        {
+          strategy: 'BatchFlight (coalesceInFlight: true, maxBatchSize: 50, maxConcurrent: 4)',
+          sqlQueries: coalescedQueries,
+          rowsFetched: coalescedRowsFetched,
+          pgTableScansDelta: Math.max(0, scanAfter3.scans - scanBefore3.scans),
+          pgCommitsDelta: Math.max(0, scanAfter3.commits - scanBefore3.commits),
+          p50Ms: Number(percentile(coalescedLatencies, 50).toFixed(2)),
+          p95Ms: Number(percentile(coalescedLatencies, 95).toFixed(2)),
+          p99Ms: Number(percentile(coalescedLatencies, 99).toFixed(2)),
+          wallMs: Number(coalescedWallMs.toFixed(2)),
         },
       ],
       queryReductionFactor: Number((unbatchedQueries / batchedQueries).toFixed(1)),
+      coalescedQueryReductionFactor: Number((unbatchedQueries / coalescedQueries).toFixed(1)),
       speedupFactor: Number((unbatchedWallMs / batchedWallMs).toFixed(2)),
+      coalescedSpeedupFactor: Number((unbatchedWallMs / coalescedWallMs).toFixed(2)),
     };
 
     writeFileSync(resolve(RESULTS_DIR, '04-postgres-nplus1.json'), JSON.stringify(report, null, 2));
 
     console.log(`Benchmark #4 — Real PostgreSQL N+1 (${pgInstance.label})`);
     console.log(`500 fan-out lookups (${report.uniqueIds} unique IDs), pg.Pool max=10\n`);
-    console.log('| Strategy | SQL queries | pg_stat scans | xact_commit Δ | p50 | p95 | p99 | Wall |');
-    console.log('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+    console.log('| Strategy | SQL queries | Rows fetched | pg_stat scans | xact_commit Δ | p50 | p95 | p99 | Wall |');
+    console.log('| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
     for (const r of report.results) {
-      console.log(`| ${r.strategy} | ${r.sqlQueries} | ${r.pgTableScansDelta} | ${r.pgCommitsDelta} | ${r.p50Ms} ms | ${r.p95Ms} ms | ${r.p99Ms} ms | ${r.wallMs} ms |`);
+      console.log(`| ${r.strategy} | ${r.sqlQueries} | ${r.rowsFetched ?? r.sqlQueries} | ${r.pgTableScansDelta} | ${r.pgCommitsDelta} | ${r.p50Ms} ms | ${r.p95Ms} ms | ${r.p99Ms} ms | ${r.wallMs} ms |`);
     }
-    console.log(`\nReduction: ${report.queryReductionFactor}x fewer SQL queries | ${report.speedupFactor}x faster wall-clock | Correctness check: PASS (500/500 rows matched)`);
+    console.log(`\nReduction: ${report.queryReductionFactor}x (default) / ${report.coalescedQueryReductionFactor}x (coalesceInFlight) fewer SQL queries | ${report.speedupFactor}x / ${report.coalescedSpeedupFactor}x faster wall-clock | Correctness check: PASS (500/500 rows matched)`);
   } finally {
     await pool.end();
     await statPool.end();

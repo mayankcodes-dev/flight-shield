@@ -12,16 +12,16 @@ import {
  */
 export interface FlightOptions<T> {
   /** Maximum duration in milliseconds before aborting the flight via `AbortSignal` and rejecting waiters. */
-  timeoutMs?: number;
+  timeoutMs?: number | undefined;
   /** Clone resolved values per caller (`true` uses `structuredClone` with JSON/identity fallback; or supply a custom cloner). */
-  clone?: boolean | ((val: T) => T);
+  clone?: boolean | ((val: T) => T) | undefined;
   /** Maximum coalesce window in milliseconds before evicting the key so new callers start a fresh flight. */
-  maxFlightWindowMs?: number;
+  maxFlightWindowMs?: number | undefined;
   /**
    * Optional per-caller `AbortSignal`. When this signal aborts, only this caller's
    * returned Promise rejects — the shared upstream flight continues for remaining callers.
    */
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -55,9 +55,9 @@ interface FlightEntry<T> {
   signal: AbortSignal;
   promise: Promise<T>;
   callers: number;
-  timer?: ReturnType<typeof setTimeout>;
-  timeoutTimer?: ReturnType<typeof setTimeout>;
-  abortListener?: () => void;
+  timer?: ReturnType<typeof setTimeout> | undefined;
+  timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
+  abortListener?: (() => void) | undefined;
 }
 
 const DEFAULT_SINGLETON_KEY = Symbol.for('flight-shield.default');
@@ -124,7 +124,7 @@ export class SingleFlight {
     if (current !== undefined) {
       this.coalescedCalls += 1;
       current.callers += 1;
-      return this.resultFor(current, options, callerSignal);
+      return this.resultFor(current, options, callerSignal, options?.timeoutMs);
     }
 
     this.executedFlights += 1;
@@ -167,10 +167,25 @@ export class SingleFlight {
   /**
    * Wraps an async function or method so concurrent calls with matching arguments
    * share a single execution, preserving the receiver `this` context.
+   *
+   * @param fn - Async function or method to deduplicate across concurrent calls.
+   * @param options - Optional flight settings (`timeoutMs`, `clone`,
+   *   `maxFlightWindowMs`, `signal`) plus an optional `keyFn` override.
+   * @returns A wrapped function with the same signature as `fn`. Rejections from
+   *   `keyFn` are returned as rejected promises (never thrown synchronously), and
+   *   invalid `timeoutMs`/`maxFlightWindowMs` reject with `RangeError`.
+   *
+   * @example
+   * ```ts
+   * const fetchUser = singleFlight.wrap(
+   *   async (id: string) => db.users.findById(id),
+   *   { keyFn: (id) => `user:${id}`, timeoutMs: 5_000 },
+   * );
+   * ```
    */
   wrap<Args extends unknown[], T>(
     fn: (...args: Args) => Promise<T>,
-    options?: FlightOptions<T> & { keyFn?: (...args: Args) => string },
+    options?: FlightOptions<T> & { keyFn?: ((...args: Args) => string) | undefined },
   ): (...args: Args) => Promise<T> {
     const { keyFn, ...flightOptions } = options ?? {};
     const self = this;
@@ -193,6 +208,10 @@ export class SingleFlight {
   /**
    * Evicts `key` from the in-flight map so subsequent callers start a fresh flight,
    * without aborting existing waiters (Go `singleflight.Group.Forget` semantics).
+   *
+   * @param key - Active flight key to detach.
+   * @returns `true` if an in-flight entry was evicted; `false` if no active
+   *   flight existed for `key`.
    */
   forget(key: string): boolean {
     const entry = this.inflight.get(key);
@@ -205,7 +224,12 @@ export class SingleFlight {
   }
 
   /**
-   * Evicts `key` and aborts its shared `AbortSignal`, rejecting all waiting callers.
+   * Evicts `key` and aborts its shared `AbortSignal`, rejecting all waiting callers
+   * with `new Error(\`Flight aborted: ${key}\`)`.
+   *
+   * @param key - Active flight key to cancel and evict.
+   * @returns `true` if an in-flight entry was aborted and removed; `false` if
+   *   no active flight existed for `key`.
    */
   abort(key: string): boolean {
     const entry = this.inflight.get(key);
@@ -255,6 +279,7 @@ export class SingleFlight {
     entry: FlightEntry<T>,
     options?: FlightOptions<T>,
     callerSignal?: AbortSignal,
+    waiterTimeoutMs?: number,
   ): Promise<FlightResult<T>> {
     const resultPromise = entry.promise.then((value) => {
       const coalescedCount = entry.callers;
@@ -265,11 +290,44 @@ export class SingleFlight {
       };
     });
 
-    if (callerSignal === undefined) {
-      return resultPromise;
+    const signalRaced = callerSignal === undefined
+      ? resultPromise
+      : raceWithAbort(resultPromise, callerSignal, getCallerAbortReason);
+
+    if (waiterTimeoutMs === undefined) {
+      return signalRaced;
     }
 
-    return raceWithAbort(resultPromise, callerSignal, getCallerAbortReason);
+    return new Promise<FlightResult<T>>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        reject(createTimeoutError());
+      }, waiterTimeoutMs);
+      unrefTimer(timer);
+
+      signalRaced.then(
+        (value) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error: unknown) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   private installWindowTimer<T>(

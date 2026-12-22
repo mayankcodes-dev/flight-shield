@@ -231,4 +231,106 @@ describe('TieredCacheAdapter', () => {
     await expect(tiered.get('k')).resolves.toEqual(env);
     expect((await l1.get('k'))?.value).toBe('from-l2');
   });
+
+  it('handles async L1 adapters and sync L1 throws on fast path', async () => {
+    const env = makeEnvelope('async-l1', 5_000, 5_000);
+    const l2 = new MemoryCacheAdapter<string>();
+    l2.set('only-l2', env, 5_000);
+
+    const asyncL1: CacheAdapter<string> = {
+      async get(key) {
+        return key === 'in-l1' ? env : undefined;
+      },
+      async set() {},
+      async delete() {},
+    };
+    const tiered = new TieredCacheAdapter({ l1: asyncL1, l2 });
+    expect(await tiered.get('in-l1')).toEqual(env);
+    expect(await tiered.get('only-l2')).toEqual(env);
+
+    const throwingL1: CacheAdapter<string> = {
+      get() {
+        throw new Error('sync l1 boom');
+      },
+      set() {},
+      delete() {},
+    };
+    await expect(new TieredCacheAdapter({ l1: throwingL1, l2 }).get('k')).rejects.toThrow('sync l1 boom');
+  });
+
+  it('fails fast with optional L2 circuitBreaker and recovers via a single half-open probe', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const l1 = new MemoryCacheAdapter<string>();
+      const l2 = new MemoryCacheAdapter<string>();
+      expect(() => new TieredCacheAdapter({ l1, l2, circuitBreaker: { failureThreshold: 0 } })).toThrow(RangeError);
+      expect(() => new TieredCacheAdapter({ l1, l2, circuitBreaker: { cooldownMs: -5 } })).toThrow(RangeError);
+
+      let failL2 = true;
+      let l2Calls = 0;
+      let releaseProbe!: () => void;
+      let blockProbe = false;
+      const onL2Error = vi.fn();
+
+      const flakyL2: CacheAdapter<string> = {
+        async get(key) {
+          l2Calls += 1;
+          if (blockProbe) {
+            await new Promise<void>((resolve) => { releaseProbe = resolve; });
+          }
+          if (failL2) {
+            throw new Error(`redis down ${key}`);
+          }
+          return makeEnvelope('recovered', 5_000, 5_000);
+        },
+        async set() {
+          if (failL2) throw new Error('redis set down');
+        },
+        async delete() {
+          if (failL2) throw new Error('redis del down');
+        },
+      };
+
+      const tiered = new TieredCacheAdapter({
+        l1,
+        l2: flakyL2,
+        onL2Error,
+        circuitBreaker: { failureThreshold: 2, cooldownMs: 1_000 },
+      });
+
+      expect(tiered.isL2CircuitOpen).toBe(false);
+      await tiered.get('a');
+      expect(tiered.isL2CircuitOpen).toBe(false);
+      await tiered.get('b');
+      expect(tiered.isL2CircuitOpen).toBe(true);
+      expect(l2Calls).toBe(2);
+
+      // While open, get/set/delete skip dead L2 immediately
+      expect(await tiered.get('c')).toBeUndefined();
+      await tiered.set('c', makeEnvelope('local'), 1_000);
+      await tiered.delete('c');
+      expect(l2Calls).toBe(2);
+      expect(onL2Error).toHaveBeenCalledTimes(2);
+
+      // After cooldown, only ONE half-open probe enters L2 while concurrent misses fail fast
+      vi.setSystemTime(11_001);
+      failL2 = false;
+      blockProbe = true;
+      const probe = tiered.get('probe');
+      const skipped = await tiered.get('skipped');
+      expect(skipped).toBeUndefined();
+      expect(l2Calls).toBe(3);
+
+      releaseProbe();
+      expect((await probe)?.value).toBe('recovered');
+      expect(tiered.isL2CircuitOpen).toBe(false);
+
+      // Also verify set/delete succeed cleanly once closed
+      await tiered.set('ok', makeEnvelope('v'), 1_000);
+      await tiered.delete('ok');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

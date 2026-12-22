@@ -4,6 +4,7 @@
 
 ## Related Issue
 
+<!-- Use `Closes #123` (or explain if this is a standalone docs/chore PR without an issue). -->
 <!-- Closes # -->
 
 ## Type of Change
@@ -12,6 +13,11 @@
 - [ ] Feature (non-breaking change with unit/integration/edge-case tests)
 - [ ] Documentation / examples
 - [ ] CI / tooling / maintenance
+
+## Before Submitting
+
+- [ ] Checked existing open PRs (`is:pr is:open`) and confirmed no active PR already resolves this issue
+- [ ] Opened this PR from a dedicated feature/fix branch on my fork (not my fork's `main` branch)
 
 ## Verification Checklist
 

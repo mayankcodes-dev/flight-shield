@@ -337,7 +337,7 @@ Contract for custom adapters:
 - Always expire stored entries using `pxMs` (equal to `ttlMs + staleTtlMs`), not `envelope.expiry`. Using `envelope.expiry` drops stale entries before the stale window runs.
 - Return `undefined` or `null` on a miss.
 
-`MemoryCacheAdapter<T>`: bounded LRU cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries?, maxBytes?, sizeOf? })`). Defaults to `maxEntries: 1_000` and unbounded `maxBytes`. When `maxBytes` is set, entries are evicted least-recently-used until `byteSize <= maxBytes` (purging expired entries first), and single entries larger than `maxBytes` are skipped cleanly. Defaults to a zero-allocation UTF-8 / JSON size estimator (`sizeOf` overrides it). Exposes `.size`, `.byteSize`, `.maxEntries`, `.maxBytes`, `.get()`, `.set()`, `.delete()`, `.clear()`, `.has(key)`, and `.keys()`. The inspection helpers do not promote entries in LRU order: `.has(key)` checks and removes the requested entry if its hard storage TTL has expired, while `.keys()` prunes expired entries and returns a snapshot of live keys in LRU-to-MRU order.
+`MemoryCacheAdapter<T>`: bounded cache in memory (`new MemoryCacheAdapter(maxEntries)` or `new MemoryCacheAdapter({ maxEntries?, maxBytes?, sizeOf?, evictionPolicy? })`). Defaults to `maxEntries: 1_000` and unbounded `maxBytes`. When `maxBytes` is set, entries are evicted according to the selected policy until `byteSize <= maxBytes` (purging expired entries first), and single entries larger than `maxBytes` are skipped cleanly. Defaults to a zero-allocation UTF-8 / JSON size estimator (`sizeOf` overrides it). Supports `evictionPolicy: "lru"` (default), `"sieve"` and `"s3-fifo"`. Exposes `.size`, `.byteSize`, `.maxEntries`, `.maxBytes`, `.evictionPolicy`, `.get()`, `.set()`, `.delete()`, `.clear()`, `.has(key)`, and `.keys()`. The inspection helpers do not promote entries under any eviction policy: `.has(key)` checks and removes the requested entry if its hard storage TTL has expired, while `.keys()` prunes expired entries and returns a snapshot of live keys in LRU-to-MRU order for `lru`, or insertion order for `sieve` and `s3-fifo`.
 
 ### L1 + L2 tiered cache (`TieredCacheAdapter`)
 
@@ -485,7 +485,7 @@ serializeKey(new Set([1, "1"])); // distinct: number:1 vs string:"1"
 <details>
 <summary>flight-shield/http — 3-line wrappers for Web, Next.js, Cloudflare Workers, Bun, Deno, Hono, Express, Fastify</summary>
 
-`flight-shield/http` is a zero-dependency, zero-peerDep subpath export built on pure Web Standard APIs. It automatically bypasses non-`GET`/`HEAD` requests, caches `2xx` responses (skipping `Cache-Control: private` and `no-store`), strips `set-cookie`/`set-cookie2`, stores JSON-serializable response snapshots (UTF-8 / chunked base64, null-body safe for `204`/`304`/`HEAD`) so concurrent callers never hit `Body already read` and Redis/Upstash adapters work seamlessly, emits `X-Cache: FRESH | STALE | MISS`, wires cancellation signals and `waitUntil`, and fails open with `onCacheError`.
+`flight-shield/http` is a zero-dependency, zero-peerDep subpath export built on pure Web Standard APIs. It automatically bypasses non-`GET`/`HEAD` requests, caches `2xx` responses (skipping `Cache-Control: private`, `no-store`, and `no-cache`), strips `set-cookie`/`set-cookie2`, stores JSON-serializable response snapshots (UTF-8 / chunked base64, null-body safe for `204`/`304`/`HEAD`) so concurrent callers never hit `Body already read` and Redis/Upstash adapters work seamlessly, emits `X-Cache: FRESH | STALE | MISS`, wires cancellation signals and `waitUntil`, and fails open with `onCacheError`.
 
 ### Next.js App Router, Cloudflare Workers, Bun.serve, Deno.serve (`withWebShield`)
 
@@ -750,19 +750,22 @@ Full reproducible suite, Docker Compose / `k6` setup, and raw JSON outputs live 
 
 ### 3. Fair head-to-head on identical infra (Node.js `v26.13.1`, Redis 7.0 TCP)
 
-| Scenario | `flight-shield` v3.5.0 (0 deps) | `async-cache-dedupe` v3.4.0 (2 deps) | `bentocache` v1.6.1 (6 deps) |
-| --- | ---: | ---: | ---: |
-| Memory hot reads (20k ops) | 1,079,284 ops/s | 1,276,406 ops/s | 579,176 ops/s |
-| Tiered L1 + Redis L2 (20k ops) | 1,117,980 ops/s | — | 669,174 ops/s |
-| Single-tier Redis L2 (500 ops, TCP) | 4,352 ops/s | 4,711 ops/s | 4,440 ops/s |
-| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 30.44 ms wall | 1 DB call · 30.21 ms wall | 1 DB call · 86.03 ms wall |
+| Scenario | `flight-shield` (LRU) | `flight-shield` (SIEVE) | `async-cache-dedupe` (2 deps) | `bentocache` (6 deps) |
+| --- | ---: | ---: | ---: | ---: |
+| Memory hot reads (20k ops) | 552,688 ops/s | **1,315,028 ops/s** | 364,576 ops/s | 211,943 ops/s |
+| Tiered L1 + Redis L2 (20k ops) | 937,462 ops/s | **1,227,672 ops/s** | — | 192,894 ops/s |
+| Single-tier Redis L2 (500 ops, TCP) | 3,509 ops/s | — | 3,895 ops/s | 3,283 ops/s |
+| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 38.58 ms wall | — | 1 DB call · 28.36 ms wall | 1 DB call · 146.51 ms wall |
+
+**Eviction hit ratio (Zipf `s=1.0` + 25% one-hit-wonder scan, `cap=500`, `60,000` ops):** `lru` `43.86%` (`54.99 ms`) → `sieve` **`52.22%`** (`22.89 ms`) → `s3-fifo` **`53.29%`** (`43.88 ms`).
 
 ### 4. Real PostgreSQL 18.7 N+1 fan-out (500 lookups, 250 unique IDs, `pg.Pool max=10`)
 
-| Strategy | SQL Queries | p50 | p99 | Wall |
-| --- | ---: | ---: | ---: | ---: |
-| Unbatched `SELECT` (N+1) | 500 | 59.88 ms | 85.22 ms | 108.66 ms |
-| `BatchFlight` (`maxBatchSize: 50, maxConcurrent: 4`) | 10 | 4.35 ms | 4.95 ms | 7.17 ms |
+| Strategy | SQL Queries | Rows Fetched | p50 | p99 | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unbatched `SELECT` (N+1) | 500 | 500 | 177.44 ms | 389.42 ms | 421.82 ms |
+| `BatchFlight` (default, `maxBatchSize: 50, maxConcurrent: 4`) | 10 | 500 | 12.46 ms | 24.20 ms | 31.10 ms |
+| `BatchFlight` (`coalesceInFlight: true`, `maxBatchSize: 50, maxConcurrent: 4`) | **5** | **250** | **11.96 ms** | **13.79 ms** | **15.22 ms** |
 
 ### Capped-pool contention benchmark (`npm run bench:pool`)
 
@@ -805,6 +808,31 @@ npm run smoke            # pure Web-API + numeric-timer edge smoke suite
 npm run bench            # build + mitata coalescing benchmark
 npm run bench:pool       # build + bounded DB pool contention benchmark
 ```
+
+</details>
+
+<details>
+<summary>Research foundation &amp; standards compliance</summary>
+
+`flight-shield` is grounded in peer-reviewed systems research — distinguishing clearly between algorithms **implemented and compliant** in the package, **partially implemented / inspired** mechanisms, and papers **researched and benchmarked only** (intentionally excluded from core to keep the bundle small and zero-dependency):
+
+### Peer-reviewed research papers
+
+| Paper | Authors &amp; Venue | How `flight-shield` applies it | Status |
+| --- | --- | --- | --- |
+| *Optimal Probabilistic Cache Stampede Prevention* (**XFetch**) | A. Vattani, F. Chierichetti &amp; K. Lowenstein (2015) | `StampedeShield` computes `now - Math.max(1, deltaMs) * beta * Math.log(Math.max(EPSILON, Math.random())) >= expiry` (skipping RNG when `beta === 0`) to trigger one early background refresh without stampedes | **Implemented &amp; compliant** |
+| *SIEVE is Simpler than LRU: an Efficient Turn-Key Eviction Algorithm for Web Caches* (**SIEVE**) | Y. Zhang, J. Yang, Y. Yue, Y. Vigfusson &amp; K. V. Rashmi (**USENIX NSDI 2024**) | `MemoryCacheAdapter({ evictionPolicy: 'sieve' })` — FIFO queue with 1-bit `visited` flag and persistent `hand` pointer; zero `Map` reordering on cache hits | **Implemented &amp; compliant** |
+| *FIFO queues are all you need for cache eviction* (**S3-FIFO**) | J. Yang, Y. Zhang, Z. Qiu, Y. Yue &amp; K. V. Rashmi (**ACM SOSP 2023**) | `MemoryCacheAdapter({ evictionPolicy: 's3-fifo' })` — Small (10%), Main (90%), and bounded metadata-only Ghost FIFO queues with 2-bit saturating frequency counters (`0..3`) for quick demotion and ghost-guided admission | **Implemented &amp; compliant** |
+| *Clipper: A Low-Latency Online Prediction Serving System* (Adaptive Micro-Batching) | D. Crankshaw, X. Wang, G. Zhou, M. J. Franklin, J. E. Gonzalez &amp; I. Stoica (**USENIX NSDI 2017**) | `BatchFlight` optional `targetLatencyMs` runs an AIMD feedback loop (`+1` on SLO-meeting full batches, `×0.5` on overshoot, clamped to `[1, maxBatchSize]`), paired with `maxConcurrentBatches` FIFO backpressure and optional `coalesceInFlight` | **Implemented &amp; compliant** |
+| *The Tail at Scale* | J. Dean &amp; L. A. Barroso (**CACM 2013**) | `TieredCacheAdapter` optional `circuitBreaker: { failureThreshold, cooldownMs }` sheds dead-L2 tail latency via fail-fast open state and a single half-open probe; `softTimeoutMs` caps stale-refresh wait time. *(Multi-replica hedged/tied requests are out of scope for a single-process library.)* | **Partially implemented** |
+| *Hashed and Hierarchical Timing Wheels* / *Hyperbolic Caching* | G. Varghese &amp; T. Lauck (**SOSP 1987**) · A. Blankstein, S. Sen &amp; M. J. Freedman (**USENIX ATC 2017**) | `MemoryCacheAdapter` tracks a scalar `minExpiresAt` bound to skip `O(n)` expiry sweeps in `O(1)` when no entry can be expired. *(Full hyperbolic random-sampling cost classes are not implemented in core.)* | **Inspired / partial** |
+| *TinyLFU: A Highly Efficient Cache Admission Policy* (**W-TinyLFU**) | G. Einziger, R. Friedman &amp; B. Manes (**ACM TOS 2017**) | Prototyped with a 4-bit Count-Min Sketch (`48.73%` vs SIEVE `48.86%` and S3-FIFO `49.42%` on Zipf + 25% scan traces); kept out of core to avoid sketch memory and hashing overhead on every read | **Researched &amp; benchmarked only** |
+
+### Web &amp; HTTP standards compliance
+
+- **RFC 9111 (HTTP Caching) — safety subset only:** `flight-shield/http` bypasses non-`GET`/`HEAD` and `Range` requests, skips non-`2xx`, `206 Partial Content`, `Cache-Control: no-store` / `private`, and `Vary: *` / `Authorization` / `Cookie`, strips `set-cookie` / `set-cookie2`, canonicalizes query parameters by UTF-16 code unit (locale-independent), and preserves protocol-relative leading slashes. It is **not** a full RFC 9111 shared HTTP proxy (no `Age` header, `max-age` directive parsing, or `ETag` / `If-None-Match` conditional revalidation).
+- **WHATWG Web Standards &amp; Universal JS:** Relies on standard `Request`, `Response`, `Headers`, `URL`, `URLSearchParams`, `AbortController`, `AbortSignal`, `DOMException`, `structuredClone`, `performance.now`, and `btoa`/`atob`. Uses zero `node:*` imports in `dist/` (verified by `npm run check:universal`); optional `globalThis.Buffer.byteLength` acceleration falls back cleanly to a pure-JS UTF-8 loop on Workers and browsers.
+- **Module &amp; Type Parity:** Dual ESM + CJS with matching `.d.ts` / `.d.cts`, `"sideEffects": false`, and `0` runtime dependencies — verified via `publint` and `@arethetypeswrong/cli` across `node10`, `node16` (CJS/ESM), and `bundler`.
 
 </details>
 

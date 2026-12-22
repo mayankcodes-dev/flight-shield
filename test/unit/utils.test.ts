@@ -152,5 +152,47 @@ describe('utils', () => {
       rejectLater(new Error('late error after abort'));
       await Promise.resolve();
     });
+
+    it('suppresses unhandled rejections when operation fails after pre-abort or synchronous abort', async () => {
+      const preAborted = new AbortController();
+      const preReason = new Error('pre-aborted');
+      preAborted.abort(preReason);
+
+      let rejectPre!: (e: unknown) => void;
+      const prePending = new Promise<string>((_resolve, reject) => {
+        rejectPre = reject;
+      });
+      await expect(raceWithAbort(prePending, preAborted.signal, (s) => s.reason)).rejects.toBe(
+        preReason,
+      );
+      rejectPre(new Error('rejected after pre-abort'));
+
+      // Also cover non-standard AbortSignal stubs that toggle aborted synchronously inside addEventListener
+      const syncReason = new Error('aborted during listener registration');
+      const syncStubSignal: {
+        aborted: boolean;
+        reason: unknown;
+        addEventListener(): void;
+        removeEventListener(): void;
+      } = {
+        aborted: false,
+        reason: syncReason,
+        addEventListener() {
+          syncStubSignal.aborted = true;
+        },
+        removeEventListener() {},
+      };
+
+      await expect(
+        raceWithAbort(
+          Promise.reject(new Error('rejected after sync abort')),
+          syncStubSignal as unknown as AbortSignal,
+          (s) => s.reason,
+        ),
+      ).rejects.toBe(syncReason);
+
+      // Flush a macrotask turn so Node's unhandledRejection check fires before test completion.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
   });
 });

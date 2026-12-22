@@ -7,8 +7,8 @@
       "name": "flight-shield",
       "version": "3.5.0",
       "runtimeDeps": 0,
-      "esmBundleBytes": 43158,
-      "httpSubpathBytes": 13905
+      "esmBundleBytes": 64722,
+      "httpSubpathBytes": 15632
     },
     {
       "name": "async-cache-dedupe",
@@ -23,95 +23,137 @@
   ],
   "memoryHotReads": [
     {
-      "library": "flight-shield (Memory)",
+      "library": "flight-shield (Memory, LRU)",
       "iterations": 20000,
-      "opsPerSec": 1079284,
+      "opsPerSec": 552688,
       "p50Ms": 0.0006,
-      "p99Ms": 0.0026,
-      "wallMs": 18.53
+      "p99Ms": 0.0128,
+      "wallMs": 36.19
+    },
+    {
+      "library": "flight-shield (Memory, SIEVE NSDI'24)",
+      "iterations": 20000,
+      "opsPerSec": 1315028,
+      "p50Ms": 0.0004,
+      "p99Ms": 0.0011,
+      "wallMs": 15.21
     },
     {
       "library": "async-cache-dedupe (Memory)",
       "iterations": 20000,
-      "opsPerSec": 1276406,
-      "p50Ms": 0.0005,
-      "p99Ms": 0.0019,
-      "wallMs": 15.67
+      "opsPerSec": 364576,
+      "p50Ms": 0.0015,
+      "p99Ms": 0.0211,
+      "wallMs": 54.86
     },
     {
       "library": "bentocache (L1 serialize:false)",
       "iterations": 20000,
-      "opsPerSec": 579176,
-      "p50Ms": 0.0012,
-      "p99Ms": 0.0057,
-      "wallMs": 34.53
+      "opsPerSec": 211943,
+      "p50Ms": 0.0033,
+      "p99Ms": 0.0149,
+      "wallMs": 94.36
     }
   ],
   "redisL2HotReads": [
     {
       "library": "flight-shield (Redis L2)",
       "iterations": 500,
-      "opsPerSec": 4352,
-      "p50Ms": 0.2235,
-      "p99Ms": 0.3158,
-      "wallMs": 114.89
+      "opsPerSec": 3509,
+      "p50Ms": 0.2692,
+      "p99Ms": 0.6354,
+      "wallMs": 142.48
     },
     {
       "library": "async-cache-dedupe (Redis)",
       "iterations": 500,
-      "opsPerSec": 4711,
-      "p50Ms": 0.2042,
-      "p99Ms": 0.3135,
-      "wallMs": 106.14
+      "opsPerSec": 3895,
+      "p50Ms": 0.2412,
+      "p99Ms": 0.555,
+      "wallMs": 128.36
     },
     {
       "library": "bentocache (Redis L2)",
       "iterations": 500,
-      "opsPerSec": 4440,
-      "p50Ms": 0.2182,
-      "p99Ms": 0.289,
-      "wallMs": 112.61
+      "opsPerSec": 3283,
+      "p50Ms": 0.2759,
+      "p99Ms": 0.672,
+      "wallMs": 152.28
     }
   ],
   "tieredL1L2HotReads": [
     {
-      "library": "flight-shield (L1 + Redis L2)",
+      "library": "flight-shield (L1 LRU + Redis L2)",
       "iterations": 20000,
-      "opsPerSec": 1117980,
-      "p50Ms": 0.0006,
-      "p99Ms": 0.0021,
-      "wallMs": 17.89
+      "opsPerSec": 937462,
+      "p50Ms": 0.0007,
+      "p99Ms": 0.0027,
+      "wallMs": 21.33
+    },
+    {
+      "library": "flight-shield (L1 SIEVE + Redis L2)",
+      "iterations": 20000,
+      "opsPerSec": 1227672,
+      "p50Ms": 0.0005,
+      "p99Ms": 0.0027,
+      "wallMs": 16.29
     },
     {
       "library": "bentocache (L1 + Redis L2)",
       "iterations": 20000,
-      "opsPerSec": 669174,
-      "p50Ms": 0.0012,
-      "p99Ms": 0.0029,
-      "wallMs": 29.89
+      "opsPerSec": 192894,
+      "p50Ms": 0.0033,
+      "p99Ms": 0.0274,
+      "wallMs": 103.68
     }
   ],
   "coldHerd200": [
     {
       "library": "flight-shield (Redis L2)",
       "dbCalls": 1,
-      "p50Ms": 28.52,
-      "p99Ms": 30.13,
-      "wallMs": 30.44
+      "p50Ms": 32.99,
+      "p99Ms": 37.84,
+      "wallMs": 38.58
     },
     {
       "library": "async-cache-dedupe (Redis)",
       "dbCalls": 1,
-      "p50Ms": 29.96,
-      "p99Ms": 29.97,
-      "wallMs": 30.21
+      "p50Ms": 27.26,
+      "p99Ms": 27.29,
+      "wallMs": 28.36
     },
     {
       "library": "bentocache (Redis L2)",
       "dbCalls": 1,
-      "p50Ms": 60.28,
-      "p99Ms": 78.87,
-      "wallMs": 86.03
+      "p50Ms": 110.39,
+      "p99Ms": 136.65,
+      "wallMs": 146.51
+    }
+  ],
+  "evictionZipfScan": [
+    {
+      "policy": "lru",
+      "capacity": 500,
+      "requests": 60000,
+      "hits": 26315,
+      "hitRatioPct": 43.86,
+      "wallMs": 54.99
+    },
+    {
+      "policy": "sieve",
+      "capacity": 500,
+      "requests": 60000,
+      "hits": 31332,
+      "hitRatioPct": 52.22,
+      "wallMs": 22.89
+    },
+    {
+      "policy": "s3-fifo",
+      "capacity": 500,
+      "requests": 60000,
+      "hits": 31976,
+      "hitRatioPct": 53.29,
+      "wallMs": 43.88
     }
   ]
 }

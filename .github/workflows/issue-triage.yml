@@ -1,0 +1,151 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  duplicate-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Suggest potentially related existing issues
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue || issue.pull_request || issue.user?.type === 'Bot') {
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const MARKER = '<!-- flight-shield:issue-triage -->';
+
+            const STOPWORDS = new Set([
+              'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'does', 'not',
+              'should', 'when', 'where', 'what', 'how', 'why', 'are', 'was', 'were', 'has',
+              'have', 'had', 'can', 'will', 'all', 'any', 'but', 'use', 'using', 'used',
+              'only', 'also', 'after', 'before', 'while', 'same', 'across', 'per', 'non',
+              'instead', 'without', 'more', 'other', 'still', 'both', 'its', 'via',
+              'bug', 'feature', 'good', 'first', 'issue', 'docs', 'doc', 'chore', 'test',
+              'tests', 'add', 'added', 'adding', 'fix', 'fixed', 'fixes', 'update',
+              'flight', 'shield', 'flight-shield', 'cache', 'http', 'node', 'nodejs',
+              'typescript', 'expected', 'actual', 'behavior', 'reproduction', 'minimal',
+              'summary', 'affected', 'primitive', 'version', 'runtime', 'happened',
+              'singleflight', 'stampedeshield', 'memorycacheadapter', 'tieredcacheadapter',
+              'batchflight', 'cacheadapter', 'serializekey',
+            ]);
+
+            function extractTokens(text) {
+              const cleaned = String(text || '')
+                .replace(/\[(?:bug|feature|good first issue|docs|ci|benchmarks)\]:?/gi, ' ')
+                .replace(/```[\s\S]*?```/g, ' ')
+                .replace(/https?:\/\/\S+/g, ' ');
+              const rawMatches = cleaned.match(/[A-Za-z][A-Za-z0-9_.-]{2,}|\b\d{3}\b/g) || [];
+              const tokens = new Set();
+              const rareIds = new Set();
+              for (const raw of rawMatches) {
+                const stripped = raw.replace(/^[._-]+|[._-]+$/g, '');
+                if (stripped.length < 3) continue;
+                const lower = stripped.toLowerCase();
+                if (!STOPWORDS.has(lower)) {
+                  tokens.add(lower);
+                  if (/[a-z][A-Z]/.test(stripped) || /[._]/.test(stripped) || /^\d{3}$/.test(stripped)) {
+                    rareIds.add(lower);
+                  }
+                }
+              }
+              return { tokens, rareIds };
+            }
+
+            function scorePair(target, candidate) {
+              const tTitle = extractTokens(target.title);
+              const cTitle = extractTokens(candidate.title);
+              const tBody = extractTokens((target.body || '').slice(0, 800));
+              const cBody = extractTokens((candidate.body || '').slice(0, 800));
+
+              const sharedTitle = [...tTitle.tokens].filter((t) => cTitle.tokens.has(t));
+              const tAll = new Set([...tTitle.tokens, ...tBody.tokens]);
+              const cAll = new Set([...cTitle.tokens, ...cBody.tokens]);
+              const sharedAll = [...tAll].filter((t) => cAll.has(t));
+              const sharedIds = [...tTitle.rareIds].filter(
+                (id) => cTitle.rareIds.has(id) || cBody.rareIds.has(id),
+              );
+
+              const titleUnion = new Set([...tTitle.tokens, ...cTitle.tokens]).size || 1;
+              const titleJaccard = sharedTitle.length / titleUnion;
+              const allUnion = new Set([...tAll, ...cAll]).size || 1;
+              const allJaccard = sharedAll.length / allUnion;
+              const score =
+                titleJaccard * 0.75 + allJaccard * 0.25 + (sharedIds.length >= 1 ? 0.12 : 0);
+
+              const matches =
+                (sharedTitle.length >= 2 && score >= 0.34) ||
+                (sharedIds.length >= 1 && sharedTitle.length >= 2 && score >= 0.30);
+
+              return { matches, score };
+            }
+
+            const [openRes, closedRes] = await Promise.all([
+              github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state: 'open',
+                sort: 'updated',
+                direction: 'desc',
+                per_page: 100,
+              }),
+              github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state: 'closed',
+                sort: 'updated',
+                direction: 'desc',
+                per_page: 50,
+              }),
+            ]);
+
+            const seen = new Set([issue.number]);
+            const candidates = [];
+            for (const item of [...openRes.data, ...closedRes.data]) {
+              if (item.pull_request || seen.has(item.number)) {
+                continue;
+              }
+              seen.add(item.number);
+              const { matches, score } = scorePair(issue, item);
+              if (matches) {
+                candidates.push({ item, score });
+              }
+            }
+
+            if (candidates.length === 0) {
+              return;
+            }
+
+            candidates.sort((a, b) => {
+              if (a.item.state !== b.item.state) {
+                return a.item.state === 'open' ? -1 : 1;
+              }
+              return b.score - a.score;
+            });
+
+            const top = candidates.slice(0, 3);
+            const lines = [
+              MARKER,
+              '### Possible related or duplicate issues',
+              'Thanks for opening this issue! Before maintainers triage it, please check whether any of these existing issues already cover the same topic:',
+              '',
+              ...top.map(({ item }) => `- #${item.number} (${item.state}) — ${item.title}`),
+              '',
+              'If this is covered by one of those threads, feel free to add details there and close this duplicate.',
+            ];
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body: lines.join('\n'),
+            });

@@ -31,6 +31,42 @@ describe('flight-shield/http unit tests', () => {
     expect(defaultHttpKey(other)).not.toBe(defaultHttpKey(a));
   });
 
+  it('sorts mixed-case query keys and values by code unit, not locale', () => {
+    // en-US collation puts "a" before "B"; a cache key must not vary with the
+    // host locale. Code-unit order puts "B" (0x42) before "a" (0x61).
+    const keys = new Request('https://api.example.com/items?a=1&B=2');
+    const values = new Request('https://api.example.com/items?tag=a&tag=B');
+    const permuted = new Request('https://api.example.com/items?B=2&a=1');
+
+    expect(defaultHttpKey(keys)).toBe('GET:https://api.example.com/items?B=2&a=1');
+    expect(defaultHttpKey(values)).toBe('GET:https://api.example.com/items?tag=B&tag=a');
+    expect(defaultHttpKey(keys)).toBe(defaultHttpKey(permuted));
+  });
+
+  it('offers web() and hono() only for shields that store response snapshots', () => {
+    const domainHttp = createHttpShield(
+      new StampedeShield<{ id: number; name: string }>(new MemoryCacheAdapter()),
+      { ttlMs: 5_000 },
+    );
+    expect(domainHttp.express).toBeTypeOf('function');
+    expect(domainHttp.fastify).toBeTypeOf('function');
+
+    const assertWebIsUnavailable = () => {
+      // @ts-expect-error a domain payload cannot be served as an HTTP snapshot
+      domainHttp.web(async () => new Response());
+      // @ts-expect-error a domain payload cannot be served as an HTTP snapshot
+      domainHttp.hono();
+    };
+    expect(assertWebIsUnavailable).toBeTypeOf('function');
+
+    const snapshotHttp = createHttpShield(
+      new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter()),
+      { ttlMs: 5_000 },
+    );
+    expect(snapshotHttp.web).toBeTypeOf('function');
+    expect(snapshotHttp.hono).toBeTypeOf('function');
+  });
+
   it('withWebShield caches JSON snapshots, coalesces concurrent callers, clones fresh Responses, strips set-cookie, and detects waitUntil', async () => {
     const redisStore = new Map<string, string>();
     const redis = {
@@ -511,6 +547,22 @@ describe('flight-shield/http unit tests', () => {
     expect(JSON.parse(sent)).toEqual({ ok: true });
   });
 
+  it('regression #90: treats absolute URL schemes case-insensitively in defaultHttpKey()', () => {
+    // A real Request normalizes its URL, so use Request-like objects to keep the raw casing.
+    const key = (url: string) => defaultHttpKey({ method: 'GET', url } as Request);
+    const expected = 'GET:https://example.com/items?a=1&b=2';
+
+    expect(key('https://example.com/items?a=1&b=2')).toBe(expected);
+    expect(key('HTTPS://Example.COM/items?b=2&a=1')).toBe(expected);
+    expect(key('HtTpS://example.com/items?b=2&a=1')).toBe(expected);
+    expect(key('HTTP://Example.COM/items')).toBe('GET:http://example.com/items');
+
+    expect(key('HTTPS://a.example/items')).not.toBe(key('HTTPS://b.example/items'));
+    expect(key('HTTPS://a.example/items')).not.toBe(key('/items'));
+
+    expect(key('//example.com/items')).toBe('GET://example.com/items');
+  });
+
   it('regression #58: keeps protocol-relative request targets distinct from root and path cache keys', async () => {
     const expressShield = new StampedeShield<{ path: string }>(new MemoryCacheAdapter());
     const expressKeys: string[] = [];
@@ -601,5 +653,366 @@ describe('flight-shield/http unit tests', () => {
       'GET://admin',
       'GET://evil.com/admin?a=1&b=2',
     ]);
+  });
+
+  it('regression #71: skips caching 206 Partial Content and bypasses cache for Range requests', async () => {
+    // 1. Web: origin returning 206 (even without a Range request header) must not cache it.
+    const partialShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let partialCalls = 0;
+    const partialHandler = withWebShield(
+      partialShield,
+      async () => {
+        partialCalls += 1;
+        if (partialCalls === 1) {
+          return new Response('abcd', {
+            status: 206,
+            headers: { 'content-range': 'bytes 0-3/10', 'content-type': 'text/plain' },
+          });
+        }
+        return new Response('abcdefghij', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const firstPartial = await partialHandler(new Request('https://example.com/partial'));
+    expect(firstPartial.status).toBe(206);
+    expect(firstPartial.headers.get('X-Cache')).toBe('MISS');
+    expect(await firstPartial.text()).toBe('abcd');
+
+    const fullAfterPartial = await partialHandler(new Request('https://example.com/partial'));
+    expect(fullAfterPartial.status).toBe(200);
+    expect(fullAfterPartial.headers.get('X-Cache')).toBe('MISS');
+    expect(await fullAfterPartial.text()).toBe('abcdefghij');
+
+    const cachedFull = await partialHandler(new Request('https://example.com/partial'));
+    expect(cachedFull.status).toBe(200);
+    expect(cachedFull.headers.get('X-Cache')).toBe('FRESH');
+    expect(await cachedFull.text()).toBe('abcdefghij');
+
+    // 2. Web: Range request before and after full GET must never poison or receive cached 200.
+    const rangeShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const rangeHandler = withWebShield(
+      rangeShield,
+      async (req) => {
+        if (req.headers.get('range') === 'bytes=0-3') {
+          return new Response('abcd', {
+            status: 206,
+            headers: { 'content-range': 'bytes 0-3/10', 'content-type': 'text/plain' },
+          });
+        }
+        return new Response('abcdefghij', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const sliceFirst = await rangeHandler(
+      new Request('https://example.com/file', { headers: { range: 'bytes=0-3' } }),
+    );
+    expect(sliceFirst.status).toBe(206);
+    expect(await sliceFirst.text()).toBe('abcd');
+
+    const fullAfterSlice = await rangeHandler(new Request('https://example.com/file'));
+    expect(fullAfterSlice.status).toBe(200);
+    expect(fullAfterSlice.headers.get('X-Cache')).toBe('MISS');
+    expect(await fullAfterSlice.text()).toBe('abcdefghij');
+
+    const sliceAfterFull = await rangeHandler(
+      new Request('https://example.com/file', { headers: { range: 'bytes=0-3' } }),
+    );
+    expect(sliceAfterFull.status).toBe(206);
+    expect(await sliceAfterFull.text()).toBe('abcd');
+
+    // 3. Hono: Range requests bypass caching in both directions.
+    const honoShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const honoMw = withHonoShield(honoShield, { ttlMs: 60_000, beta: 0 });
+    const runHono = async (headers?: Record<string, string>) => {
+      const ctx: HonoContextLike = {
+        req: { raw: new Request('https://hono.dev/file', headers ? { headers } : undefined) },
+        res: new Response('placeholder', { status: 200 }),
+      };
+      await honoMw(ctx, async () => {
+        if (ctx.req.raw.headers.get('range') === 'bytes=0-3') {
+          ctx.res = new Response('abcd', {
+            status: 206,
+            headers: { 'content-range': 'bytes 0-3/10', 'content-type': 'text/plain' },
+          });
+        } else {
+          ctx.res = new Response('abcdefghij', {
+            status: 200,
+            headers: { 'content-type': 'text/plain' },
+          });
+        }
+      });
+      return ctx.res;
+    };
+
+    const hSlice1 = await runHono({ range: 'bytes=0-3' });
+    expect(hSlice1.status).toBe(206);
+    expect(await hSlice1.text()).toBe('abcd');
+
+    const hFull = await runHono();
+    expect(hFull.status).toBe(200);
+    expect(hFull.headers.get('X-Cache')).toBe('MISS');
+    expect(await hFull.text()).toBe('abcdefghij');
+
+    const hSlice2 = await runHono({ range: 'bytes=0-3' });
+    expect(hSlice2.status).toBe(206);
+    expect(await hSlice2.text()).toBe('abcd');
+  });
+
+  it('regression #89: preserves Content-Length on HEAD responses across MISS, FRESH, and STALE while stripping it for GET', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      // 1. withWebShield HEAD preserves Content-Length across MISS, FRESH, and STALE
+      const webShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+      let webCalls = 0;
+      const webHandler = withWebShield(
+        webShield,
+        async () => {
+          webCalls += 1;
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'content-length': '4096',
+              'content-type': 'application/octet-stream',
+              'content-encoding': 'gzip',
+              'transfer-encoding': 'chunked',
+            },
+          });
+        },
+        { ttlMs: 1_000, staleTtlMs: 5_000, beta: 0 },
+      );
+
+      const webMiss = await webHandler(new Request('https://example.com/file.bin', { method: 'HEAD' }));
+      expect(webMiss.headers.get('x-cache')).toBe('MISS');
+      expect(webMiss.headers.get('content-length')).toBe('4096');
+      expect(webMiss.headers.get('content-encoding')).toBeNull();
+      expect(webMiss.headers.get('transfer-encoding')).toBeNull();
+
+      const webFresh = await webHandler(new Request('https://example.com/file.bin', { method: 'HEAD' }));
+      expect(webFresh.headers.get('x-cache')).toBe('FRESH');
+      expect(webFresh.headers.get('content-length')).toBe('4096');
+      expect(webFresh.headers.get('content-encoding')).toBeNull();
+      expect(webFresh.headers.get('transfer-encoding')).toBeNull();
+
+      // Advance past ttlMs (1_000ms) into staleTtlMs window (1_500ms) -> STALE
+      vi.advanceTimersByTime(1_500);
+      const webStale = await webHandler(new Request('https://example.com/file.bin', { method: 'HEAD' }));
+      expect(webStale.headers.get('x-cache')).toBe('STALE');
+      expect(webStale.headers.get('content-length')).toBe('4096');
+      expect(webCalls).toBeGreaterThanOrEqual(1);
+
+      // 2. withHonoShield HEAD preserves Content-Length across MISS, FRESH, and STALE
+      const honoShield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+      const honoMw = withHonoShield(honoShield, { ttlMs: 1_000, staleTtlMs: 5_000, beta: 0 });
+      const runHonoHead = async () => {
+        const ctx: HonoContextLike = {
+          req: { raw: new Request('https://hono.dev/file.bin', { method: 'HEAD' }) },
+          res: new Response(),
+        };
+        await honoMw(ctx, async () => {
+          ctx.res = new Response(null, {
+            status: 200,
+            headers: {
+              'content-length': '8192',
+              'content-type': 'application/octet-stream',
+              'content-encoding': 'br',
+            },
+          });
+        });
+        return ctx.res;
+      };
+
+      const honoMiss = await runHonoHead();
+      expect(honoMiss.headers.get('x-cache')).toBe('MISS');
+      expect(honoMiss.headers.get('content-length')).toBe('8192');
+      expect(honoMiss.headers.get('content-encoding')).toBeNull();
+
+      const honoFresh = await runHonoHead();
+      expect(honoFresh.headers.get('x-cache')).toBe('FRESH');
+      expect(honoFresh.headers.get('content-length')).toBe('8192');
+
+      vi.advanceTimersByTime(1_500);
+      const honoStale = await runHonoHead();
+      expect(honoStale.headers.get('x-cache')).toBe('STALE');
+      expect(honoStale.headers.get('content-length')).toBe('8192');
+
+      // 3. Non-HEAD (GET) responses still strip content-encoding, content-length, and transfer-encoding
+      const getHandler = withWebShield(
+        webShield,
+        async () =>
+          new Response('hello world', {
+            status: 200,
+            headers: {
+              'content-type': 'text/plain',
+              'content-length': '999',
+              'content-encoding': 'gzip',
+              'transfer-encoding': 'chunked',
+            },
+          }),
+        { ttlMs: 5_000, beta: 0 },
+      );
+
+      const getMiss = await getHandler(new Request('https://example.com/get-file'));
+      expect(getMiss.headers.get('x-cache')).toBe('MISS');
+      expect(getMiss.headers.get('content-length')).toBeNull();
+      expect(getMiss.headers.get('content-encoding')).toBeNull();
+      expect(getMiss.headers.get('transfer-encoding')).toBeNull();
+
+      const getFresh = await getHandler(new Request('https://example.com/get-file'));
+      expect(getFresh.headers.get('x-cache')).toBe('FRESH');
+      expect(getFresh.headers.get('content-length')).toBeNull();
+      expect(getFresh.headers.get('content-encoding')).toBeNull();
+      expect(getFresh.headers.get('transfer-encoding')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips caching Cache-Control: no-cache responses in withWebShield', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json(
+          { version: originCalls },
+          { headers: { 'cache-control': 'no-cache' } },
+        );
+      },
+      { ttlMs: 60_000, staleTtlMs: 60_000, beta: 0 },
+    );
+
+    const first = await handler(new Request('https://example.com/no-cache'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(await first.json()).toEqual({ version: 1 });
+
+    const second = await handler(new Request('https://example.com/no-cache'));
+    expect(second.headers.get('x-cache')).toBe('MISS');
+    expect(await second.json()).toEqual({ version: 2 });
+    expect(originCalls).toBe(2);
+  });
+
+  it.each([
+    'NO-CACHE',
+    'no-cache="set-cookie"',
+    'no-cache="Set-Cookie, Authorization"',
+    'no-cache, max-age=60',
+    'public, no-cache',
+  ])('skips caching Cache-Control directive variant %j in withWebShield', async (cacheControl) => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json({ call: originCalls }, { headers: { 'cache-control': cacheControl } });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const first = await handler(new Request('https://example.com/variant'));
+    const second = await handler(new Request('https://example.com/variant'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('MISS');
+    expect(await first.json()).toEqual({ call: 1 });
+    expect(await second.json()).toEqual({ call: 2 });
+    expect(originCalls).toBe(2);
+  });
+
+  it.each([
+    'must-revalidate',
+    'public, max-age=60, must-revalidate',
+    'max-age=60, ext="a, no-cache"',
+  ])('continues caching unrelated Cache-Control header %j in withWebShield', async (cacheControl) => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json({ call: originCalls }, { headers: { 'cache-control': cacheControl } });
+      },
+      { ttlMs: 60_000, beta: 0 },
+    );
+
+    const first = await handler(new Request('https://example.com/cacheable'));
+    const second = await handler(new Request('https://example.com/cacheable'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('FRESH');
+    expect(await second.json()).toEqual({ call: 1 });
+    expect(originCalls).toBe(1);
+  });
+
+  it.each([
+    'no-cache',
+    'NO-CACHE',
+    'no-cache="set-cookie"',
+    'no-cache="Set-Cookie, Authorization"',
+    'no-cache, max-age=60',
+    'public, no-cache',
+  ])('skips caching Cache-Control %j responses in withHonoShield', async (cacheControl) => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const middleware = withHonoShield(shield, { ttlMs: 60_000, beta: 0 });
+    let originCalls = 0;
+
+    const run = async () => {
+      const ctx: HonoContextLike = {
+        req: { raw: new Request('https://hono.dev/no-cache') },
+        res: new Response('placeholder'),
+      };
+      await middleware(ctx, async () => {
+        originCalls += 1;
+        ctx.res = Response.json(
+          { call: originCalls },
+          { headers: { 'cache-control': cacheControl } },
+        );
+      });
+      return ctx.res;
+    };
+
+    const first = await run();
+    const second = await run();
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('MISS');
+    expect(await first.json()).toEqual({ call: 1 });
+    expect(await second.json()).toEqual({ call: 2 });
+    expect(originCalls).toBe(2);
+  });
+
+  it('allows custom shouldCacheResponse to cache Cache-Control: no-cache responses', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let originCalls = 0;
+    const handler = withWebShield(
+      shield,
+      async () => {
+        originCalls += 1;
+        return Response.json(
+          { call: originCalls },
+          { headers: { 'cache-control': 'no-cache' } },
+        );
+      },
+      {
+        ttlMs: 60_000,
+        beta: 0,
+        shouldCacheResponse: (res) => res.ok,
+      },
+    );
+
+    const first = await handler(new Request('https://example.com/override'));
+    const second = await handler(new Request('https://example.com/override'));
+    expect(first.headers.get('x-cache')).toBe('MISS');
+    expect(second.headers.get('x-cache')).toBe('FRESH');
+    expect(await second.json()).toEqual({ call: 1 });
+    expect(originCalls).toBe(1);
   });
 });

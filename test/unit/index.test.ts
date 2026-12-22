@@ -45,7 +45,7 @@ describe('public index barrel', () => {
   });
 
   it('exports complete TypeScript contracts', () => {
-    expectTypeOf<FlightOptions<string>>().toExtend<{ timeoutMs?: number }>();
+    expectTypeOf<FlightOptions<string>>().toExtend<{ timeoutMs?: number | undefined }>();
     expectTypeOf<FlightResult<number>>().toExtend<{ value: number; shared: boolean; coalescedCount: number }>();
     expectTypeOf<SingleFlightStats>().toExtend<{ totalCalls: number; executedFlights: number; coalescedCalls: number; errors: number }>();
     expectTypeOf<CacheOperation>().toEqualTypeOf<'get' | 'set' | 'delete'>();
@@ -54,10 +54,10 @@ describe('public index barrel', () => {
     expectTypeOf<ShieldResult<string>>().toExtend<{ status: CacheHitStatus; cacheError: boolean }>();
     expectTypeOf<ShieldStats>().toExtend<{ freshHits: number; staleHits: number; misses: number; hitRatio: number }>();
     expectTypeOf<ShieldOptions<string>>().toExtend<FlightOptions<string>>();
-    expectTypeOf<MemoryCacheAdapterOptions<string>>().toExtend<{ maxEntries?: number; maxBytes?: number }>();
+    expectTypeOf<MemoryCacheAdapterOptions<string>>().toExtend<{ maxEntries?: number | undefined; maxBytes?: number | undefined }>();
     expectTypeOf<TieredCacheAdapterOptions<string>>().toExtend<{ l1: CacheAdapter<string>; l2: CacheAdapter<string> }>();
-    expectTypeOf<BatchOptions<number>>().toExtend<{ maxBatchSize?: number }>();
-    expectTypeOf<RedisAdapterOptions<string>>().toExtend<{ prefix?: string }>();
+    expectTypeOf<BatchOptions<number>>().toExtend<{ maxBatchSize?: number | undefined }>();
+    expectTypeOf<RedisAdapterOptions<string>>().toExtend<{ prefix?: string | undefined }>();
     expectTypeOf<CacheAdapter<string>>().toBeObject();
     expectTypeOf<NodeRedisClientLike>().toExtend<RedisClientLike>();
     expectTypeOf<IORedisClientLike>().toExtend<RedisClientLike>();

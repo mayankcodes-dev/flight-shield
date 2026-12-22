@@ -67,23 +67,38 @@ export interface ShieldStats {
   hitRatio: number;
 }
 
+/** Eviction policy used by `MemoryCacheAdapter` when at capacity. */
+export type EvictionPolicy = 'lru' | 'sieve' | 's3-fifo';
+
 /**
  * Configuration options for `MemoryCacheAdapter`.
  */
 export interface MemoryCacheAdapterOptions<T> {
   /** Maximum number of cached entries (positive safe integer). @default 1_000 */
-  maxEntries?: number;
+  maxEntries?: number | undefined;
   /**
    * Optional byte-budget ceiling across all cached entries (positive safe integer).
-   * When set, least-recently-used entries are evicted until `byteSize <= maxBytes`,
+   * When set, evicted entries follow `evictionPolicy` until `byteSize <= maxBytes`,
    * and single entries exceeding `maxBytes` are skipped cleanly.
    */
-  maxBytes?: number;
+  maxBytes?: number | undefined;
   /**
    * Optional custom byte-size estimator per cached value and key.
-   * Defaults to a zero-dependency UTF-8 / JSON size estimator.
+   * Defaults to a zero-dependency UTF-8 / structured-value size estimator.
    */
-  sizeOf?: (value: T, key: string) => number;
+  sizeOf?: ((value: T, key: string) => number) | undefined;
+  /**
+   * Eviction algorithm when `maxEntries` or `maxBytes` is exceeded:
+   * - `'lru'` (default): strict least-recently-used via `Map` insertion order.
+   * - `'sieve'`: SIEVE (Zhang et al., USENIX NSDI 2024) — zero `Map` mutation
+   *   on cache hits (`visited` flag + FIFO hand pointer), higher throughput and
+   *   stronger scan resistance under skewed web traffic.
+   * - `'s3-fifo'`: S3-FIFO (Yang et al., ACM SOSP 2023) — Small (10%), Main (90%),
+   *   and Ghost FIFO queues with 2-bit frequency counters (0..3) for quick
+   *   demotion of one-hit wonders and ghost-guided admission.
+   * @default 'lru'
+   */
+  evictionPolicy?: EvictionPolicy | undefined;
 }
 
 /**
@@ -117,26 +132,26 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    *
    * @default 60_000
    */
-  ttlMs?: number | ((value: T) => number);
+  ttlMs?: number | ((value: T) => number) | undefined;
 
   /** How long (ms) a stale value may still be served while a background
    *  refresh is running.  Set to `0` to disable stale-while-revalidate.
    * @default 0
    */
-  staleTtlMs?: number;
+  staleTtlMs?: number | undefined;
 
   /**
    * XFetch early-expiry aggressiveness.  Higher values trigger background
    * refreshes earlier (before the TTL expires).  `0` disables early refresh.
    * @default 1
    */
-  beta?: number;
+  beta?: number | undefined;
 
   /**
    * Called when a background (stale-while-revalidate) refresh fails.
    * If omitted, errors are silently swallowed so callers still receive stale data.
    */
-  onBackgroundError?: (error: unknown, key: string) => void | Promise<void>;
+  onBackgroundError?: ((error: unknown, key: string) => void | Promise<void>) | undefined;
 
   /**
    * Fail-open error hook invoked when `cache.get()`, `cache.set()`, or `cache.delete()`
@@ -146,11 +161,11 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    * through `SingleFlight`) and cache write failures return the loaded value instead of
    * crashing the request.
    */
-  onCacheError?: (
+  onCacheError?: ((
     error: unknown,
     operation: CacheOperation,
     key: string,
-  ) => void | Promise<void>;
+  ) => void | Promise<void>) | undefined;
 
   /**
    * Predicate called **after** the loader resolves.  Return `false` to skip
@@ -163,7 +178,7 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    * When `false` is returned the value is still returned to the caller — it
    * just never enters the cache, so the next call will invoke the loader again.
    */
-  shouldCache?: (value: T) => boolean;
+  shouldCache?: ((value: T) => boolean) | undefined;
 
   /**
    * Optional soft latency budget (ms) for stale entries (`expiry <= now < staleExpiry`).
@@ -177,7 +192,7 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    *
    * Hard `timeoutMs` continues to control the loader's upstream `AbortSignal`.
    */
-  softTimeoutMs?: number;
+  softTimeoutMs?: number | undefined;
 
   /**
    * Serverless / edge-runtime hook.  Pass the platform's `waitUntil` function
@@ -194,28 +209,34 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    * shield.getOrSet(key, loader, { waitUntil: ctx.waitUntil.bind(ctx) });
    * ```
    */
-  waitUntil?: (promise: Promise<unknown>) => void;
+  waitUntil?: ((promise: Promise<unknown>) => void) | undefined;
 }
 
 interface MemoryEntry<T> {
+  key: string;
   envelope: ShieldEnvelope<T>;
   expiresAt: number;
   bytes: number;
+  visited: boolean;
+  freq: number;
+  queue: 0 | 1;
+  prev: MemoryEntry<T> | null;
+  next: MemoryEntry<T> | null;
 }
 
 interface NormalizedShieldOptions<T> {
   ttlMs: number | ((value: T) => number);
   staleTtlMs: number;
   beta: number;
-  softTimeoutMs?: number;
-  timeoutMs?: number;
-  maxFlightWindowMs?: number;
-  signal?: AbortSignal;
-  clone?: ShieldOptions<T>['clone'];
-  onBackgroundError?: ShieldOptions<T>['onBackgroundError'];
-  onCacheError?: ShieldOptions<T>['onCacheError'];
-  shouldCache?: ShieldOptions<T>['shouldCache'];
-  waitUntil?: ShieldOptions<T>['waitUntil'];
+  softTimeoutMs?: number | undefined;
+  timeoutMs?: number | undefined;
+  maxFlightWindowMs?: number | undefined;
+  signal?: AbortSignal | undefined;
+  clone?: ShieldOptions<T>['clone'] | undefined;
+  onBackgroundError?: ShieldOptions<T>['onBackgroundError'] | undefined;
+  onCacheError?: ShieldOptions<T>['onCacheError'] | undefined;
+  shouldCache?: ShieldOptions<T>['shouldCache'] | undefined;
+  waitUntil?: ShieldOptions<T>['waitUntil'] | undefined;
 }
 
 interface InflightLoadState {
@@ -237,7 +258,26 @@ function getCallerAbortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
 }
 
+function isThenable<T>(value: unknown): value is PromiseLike<T> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as PromiseLike<T>).then === 'function'
+  );
+}
+
+type BufferByteLengthFn = (input: string, encoding: 'utf8') => number;
+const globalBuffer = (globalThis as { Buffer?: { byteLength?: BufferByteLengthFn } }).Buffer;
+// Runtime-safe native UTF-8 byte counter (zero node:* imports; falls back cleanly on Workers/browsers).
+const fastUtf8ByteLength: BufferByteLengthFn | undefined =
+  typeof globalBuffer?.byteLength === 'function'
+    ? globalBuffer.byteLength.bind(globalBuffer)
+    : undefined;
+
 function utf8ByteLength(text: string): number {
+  if (text.length >= 64 && fastUtf8ByteLength !== undefined) {
+    return fastUtf8ByteLength(text, 'utf8');
+  }
   let bytes = 0;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -260,12 +300,34 @@ function utf8ByteLength(text: string): number {
   return bytes;
 }
 
-function estimateOwnProperties(value: object, seen: WeakSet<object>): number {
+const hasOwn = Object.prototype.hasOwnProperty;
+
+function estimateOwnProperties(value: object, seen: WeakSet<object> | undefined): number {
   let total = 0;
-  for (const key of Object.keys(value)) {
+  const record = value as Record<string, unknown>;
+  for (const key in value) {
+    if (!hasOwn.call(value, key)) {
+      continue;
+    }
     total += utf8ByteLength(key);
     try {
-      total += estimateValueBytes((value as Record<string, unknown>)[key], seen);
+      const prop = record[key];
+      if (prop !== null && prop !== undefined) {
+        const t = typeof prop;
+        if (t === 'string') {
+          total += utf8ByteLength(prop as string);
+        } else if (t === 'number') {
+          total += 8;
+        } else if (t === 'boolean') {
+          total += 4;
+        } else {
+          if (seen === undefined) {
+            seen = new WeakSet<object>();
+            seen.add(value);
+          }
+          total += estimateValueBytes(prop, seen);
+        }
+      }
     } catch {
       // A throwing getter still costs its key, but its value cannot be measured.
     }
@@ -273,7 +335,7 @@ function estimateOwnProperties(value: object, seen: WeakSet<object>): number {
   return total;
 }
 
-function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet()): number {
+function estimateValueBytes(value: unknown, seen?: WeakSet<object>): number {
   if (value === null || value === undefined) {
     return 0;
   }
@@ -291,12 +353,10 @@ function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet(
     case 'function':
       return utf8ByteLength(value.name);
     case 'object': {
-      // Circular and shared references are counted once; recursing again would
-      // overstate the budget without telling the caller anything new.
-      if (seen.has(value)) {
-        return 0;
+      // Single prototype compare skips 8 instanceof walks for plain JSON objects (immune to shadowed .constructor).
+      if (seen === undefined && Object.getPrototypeOf(value) === Object.prototype) {
+        return estimateOwnProperties(value, undefined);
       }
-      seen.add(value);
 
       if (value instanceof ArrayBuffer) {
         return value.byteLength;
@@ -310,39 +370,79 @@ function estimateValueBytes(value: unknown, seen: WeakSet<object> = new WeakSet(
       if (value instanceof RegExp) {
         return utf8ByteLength(value.source) + utf8ByteLength(value.flags);
       }
+
+      // Fast path for non-plain flat objects (e.g. Object.create(null) / class instances) without WeakSet.
+      if (
+        seen === undefined &&
+        !Array.isArray(value) &&
+        !(value instanceof Map) &&
+        !(value instanceof Set) &&
+        !(value instanceof Error) &&
+        !(typeof URL !== 'undefined' && value instanceof URL) &&
+        !(typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) &&
+        !(typeof Headers !== 'undefined' && value instanceof Headers)
+      ) {
+        return estimateOwnProperties(value, undefined);
+      }
+
+      const visited = seen ?? new WeakSet<object>();
+      // Circular and shared references are counted once; recursing again would
+      // overstate the budget without telling the caller anything new.
+      if (visited.has(value)) {
+        return 0;
+      }
+      visited.add(value);
+
       if (value instanceof Error) {
         let total = utf8ByteLength(value.name) + utf8ByteLength(value.message);
         if (typeof value.stack === 'string') {
           total += utf8ByteLength(value.stack);
         }
         if ('cause' in value) {
-          total += estimateValueBytes(value.cause, seen);
+          total += estimateValueBytes(value.cause, visited);
         }
-        return total + estimateOwnProperties(value, seen);
+        return total + estimateOwnProperties(value, visited);
       }
       if (value instanceof Map) {
         let total = 0;
         for (const [k, v] of value.entries()) {
-          total += estimateValueBytes(k, seen) + estimateValueBytes(v, seen);
+          total += estimateValueBytes(k, visited) + estimateValueBytes(v, visited);
         }
         return total;
       }
       if (value instanceof Set) {
         let total = 0;
         for (const item of value.values()) {
-          total += estimateValueBytes(item, seen);
+          total += estimateValueBytes(item, visited);
         }
         return total;
       }
       if (Array.isArray(value)) {
         let total = 0;
-        for (const item of value) {
-          total += estimateValueBytes(item, seen);
+        for (let i = 0; i < value.length; i += 1) {
+          total += estimateValueBytes(value[i], visited);
         }
         return total;
       }
+      if (typeof URL !== 'undefined' && value instanceof URL) {
+        return utf8ByteLength(value.href) + estimateOwnProperties(value, visited);
+      }
+      if (typeof URLSearchParams !== 'undefined' && value instanceof URLSearchParams) {
+        let total = 0;
+        for (const [k, v] of value.entries()) {
+          total += utf8ByteLength(k) + utf8ByteLength(v);
+        }
+        return total + estimateOwnProperties(value, visited);
+      }
+      if (typeof Headers !== 'undefined' && value instanceof Headers) {
+        let total = 0;
+        for (const [name, val] of value.entries()) {
+          total += utf8ByteLength(name) + utf8ByteLength(val);
+        }
+        return total + estimateOwnProperties(value, visited);
+      }
 
-      return estimateOwnProperties(value, seen);
+      return estimateOwnProperties(value, visited);
     }
     default:
       return 0;
@@ -354,17 +454,45 @@ function estimateEntryBytes(value: unknown, key: string): number {
 }
 
 /**
- * Bounded in-memory LRU cache implementing `CacheAdapter<T>`.
- * Supports entry-count bounds (`maxEntries`) and optional byte-budget bounds (`maxBytes` / `sizeOf`).
+ * Bounded in-memory cache implementing `CacheAdapter<T>` with pluggable
+ * `'lru'` (default), `'sieve'` (USENIX NSDI 2024), or `'s3-fifo'` (ACM SOSP 2023)
+ * eviction, entry-count bounds (`maxEntries`), optional byte-budget bounds
+ * (`maxBytes` / `sizeOf`), and O(1) earliest-expiry tracking.
  */
 export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
   readonly maxEntries: number;
   readonly maxBytes: number;
-  private readonly sizeOf?: (value: T, key: string) => number;
+  readonly evictionPolicy: EvictionPolicy;
+  private readonly isSieve: boolean;
+  private readonly isS3Fifo: boolean;
+  private readonly sizeOf?: ((value: T, key: string) => number) | undefined;
   private readonly entries = new Map<string, MemoryEntry<T>>();
   private currentBytes = 0;
+  private minExpiresAt = Number.POSITIVE_INFINITY;
+  private sieveHead: MemoryEntry<T> | null = null;
+  private sieveTail: MemoryEntry<T> | null = null;
+  private sieveHand: MemoryEntry<T> | null = null;
+  private readonly s3Small = new Map<string, MemoryEntry<T>>();
+  private readonly s3Main = new Map<string, MemoryEntry<T>>();
+  private readonly s3Ghost = new Map<string, true>();
+  private s3SmallBytes = 0;
+  private readonly s3SmallMaxEntries: number;
+  private readonly s3SmallMaxBytes: number;
 
+  /**
+   * Creates an in-memory cache adapter bounded by `maxEntries` (default `1_000`).
+   *
+   * @param maxEntries - Maximum number of entries using the default `'lru'` policy.
+   * @throws {RangeError} If `maxEntries` is not a positive safe integer.
+   */
   constructor(maxEntries?: number);
+  /**
+   * Creates an in-memory cache adapter with custom capacity, sizing, and eviction policy.
+   *
+   * @param options - Capacity (`maxEntries`, `maxBytes`), custom `sizeOf`, and `evictionPolicy`.
+   * @throws {RangeError} If `maxEntries` or `maxBytes` is not a positive safe
+   *   integer, or if `evictionPolicy` is not `'lru'`, `'sieve'`, or `'s3-fifo'`.
+   */
   constructor(options?: MemoryCacheAdapterOptions<T>);
   constructor(maxEntriesOrOptions: number | MemoryCacheAdapterOptions<T> = 1_000) {
     const isNumber = typeof maxEntriesOrOptions === 'number';
@@ -377,6 +505,9 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     const sizeOf = isNumber
       ? undefined
       : maxEntriesOrOptions.sizeOf;
+    const evictionPolicy: EvictionPolicy = isNumber
+      ? 'lru'
+      : maxEntriesOrOptions.evictionPolicy ?? 'lru';
 
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError('maxEntries must be a positive safe integer');
@@ -386,23 +517,44 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
       throw new RangeError('maxBytes must be a positive safe integer');
     }
 
+    if (evictionPolicy !== 'lru' && evictionPolicy !== 'sieve' && evictionPolicy !== 's3-fifo') {
+      throw new RangeError("evictionPolicy must be 'lru', 'sieve', or 's3-fifo'");
+    }
+
     this.maxEntries = maxEntries;
     this.maxBytes = maxBytes ?? Number.POSITIVE_INFINITY;
     this.sizeOf = sizeOf;
+    this.evictionPolicy = evictionPolicy;
+    this.isSieve = evictionPolicy === 'sieve';
+    this.isS3Fifo = evictionPolicy === 's3-fifo';
+    this.s3SmallMaxEntries = Math.max(1, Math.floor(this.maxEntries * 0.1));
+    this.s3SmallMaxBytes =
+      this.maxBytes === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY
+        : Math.max(1, Math.floor(this.maxBytes * 0.1));
   }
 
+  /**
+   * Number of non-expired entries currently stored in memory.
+   *
+   * @returns Live entry count after lazily pruning expired entries.
+   */
   get size(): number {
-    this.removeExpired();
+    this.removeExpired(Date.now());
     return this.entries.size;
   }
 
-  /** Total estimated bytes currently stored across non-expired entries. */
+  /**
+   * Total estimated bytes currently stored across non-expired entries.
+   *
+   * @returns Live byte usage after lazily pruning expired entries.
+   */
   get byteSize(): number {
-    this.removeExpired();
+    this.removeExpired(Date.now());
     return this.currentBytes;
   }
 
-  /** Check for a live entry without promoting it in LRU order. */
+  /** Check for a live entry without affecting the eviction policy. */
   has(key: string): boolean {
     const entry = this.entries.get(key);
     if (entry === undefined) {
@@ -415,12 +567,18 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     return true;
   }
 
-  /** Return a snapshot of live keys in least-to-most-recently-used order. */
+  /** Return a snapshot of live keys in LRU-to-MRU order under lru, or insertion order under sieve and s3-fifo. */
   keys(): string[] {
-    this.removeExpired();
+    this.removeExpired(Date.now());
     return Array.from(this.entries.keys());
   }
 
+  /**
+   * Looks up `key` in memory, deleting and returning `undefined` if expired.
+   *
+   * @param key - Cache key to look up.
+   * @returns The cached `ShieldEnvelope<T>`, or `undefined` when missing or expired.
+   */
   get(key: string): ShieldEnvelope<T> | undefined {
     const entry = this.entries.get(key);
     if (entry === undefined) {
@@ -432,11 +590,36 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
       return undefined;
     }
 
+    if (this.isSieve) {
+      // SIEVE hit path (NSDI 2024): single flag write, zero Map/list mutation.
+      if (!entry.visited) {
+        entry.visited = true;
+      }
+      return entry.envelope;
+    }
+
+    if (this.isS3Fifo) {
+      // S3-FIFO hit path (SOSP 2023): 2-bit saturating counter (0..3), zero Map mutation.
+      if (entry.freq < 3) {
+        entry.freq += 1;
+      }
+      return entry.envelope;
+    }
+
     this.entries.delete(key);
     this.entries.set(key, entry);
     return entry.envelope;
   }
 
+  /**
+   * Stores `envelope` under `key` for `pxMs` milliseconds, evicting entries as
+   * needed to satisfy `maxEntries` and `maxBytes`.
+   *
+   * @param key - Cache key to write.
+   * @param envelope - Shield metadata and cached payload.
+   * @param pxMs - Hard storage lifetime in milliseconds (`0` removes any existing entry).
+   * @throws {RangeError} If `pxMs` is negative or non-finite.
+   */
   set(key: string, envelope: ShieldEnvelope<T>, pxMs: number): void {
     validateNonNegativeDuration('pxMs', pxMs);
 
@@ -459,19 +642,70 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
       return;
     }
 
+    const now = Date.now();
     if (
       this.entries.size >= this.maxEntries ||
       (this.maxBytes !== Number.POSITIVE_INFINITY && this.currentBytes + bytes > this.maxBytes)
     ) {
-      this.removeExpired();
+      this.removeExpired(now);
     }
 
-    this.entries.set(key, {
+    const expiresAt = now + pxMs;
+    if (expiresAt < this.minExpiresAt) {
+      this.minExpiresAt = expiresAt;
+    }
+
+    const entry: MemoryEntry<T> = {
+      key,
       envelope,
-      expiresAt: Date.now() + pxMs,
+      expiresAt,
       bytes,
-    });
+      visited: false,
+      freq: 0,
+      queue: 0,
+      prev: null,
+      next: null,
+    };
+
+    this.entries.set(key, entry);
     this.currentBytes += bytes;
+
+    if (this.isSieve) {
+      entry.next = this.sieveHead;
+      if (this.sieveHead !== null) {
+        this.sieveHead.prev = entry;
+      } else {
+        this.sieveTail = entry;
+      }
+      this.sieveHead = entry;
+      if (this.sieveHand === null) {
+        this.sieveHand = this.sieveTail;
+      }
+      while (this.entries.size > this.maxEntries || this.currentBytes > this.maxBytes) {
+        if (!this.evictSieve()) {
+          break;
+        }
+      }
+      return;
+    }
+
+    if (this.isS3Fifo) {
+      if (this.s3Ghost.has(key)) {
+        this.s3Ghost.delete(key);
+        entry.queue = 1;
+        this.s3Main.set(key, entry);
+      } else {
+        entry.queue = 0;
+        this.s3Small.set(key, entry);
+        this.s3SmallBytes += bytes;
+      }
+      while (this.entries.size > this.maxEntries || this.currentBytes > this.maxBytes) {
+        if (!this.evictS3Fifo()) {
+          break;
+        }
+      }
+      return;
+    }
 
     while (this.entries.size > this.maxEntries || this.currentBytes > this.maxBytes) {
       const oldest = this.entries.entries().next().value as [string, MemoryEntry<T>] | undefined;
@@ -482,6 +716,11 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     }
   }
 
+  /**
+   * Removes `key` from memory if present (no-op if missing).
+   *
+   * @param key - Cache key to delete.
+   */
   delete(key: string): void {
     const existing = this.entries.get(key);
     if (existing !== undefined) {
@@ -489,9 +728,18 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     }
   }
 
+  /** Removes all cached entries and resets byte accounting and eviction metadata. */
   clear(): void {
     this.entries.clear();
     this.currentBytes = 0;
+    this.minExpiresAt = Number.POSITIVE_INFINITY;
+    this.sieveHead = null;
+    this.sieveTail = null;
+    this.sieveHand = null;
+    this.s3Small.clear();
+    this.s3Main.clear();
+    this.s3Ghost.clear();
+    this.s3SmallBytes = 0;
   }
 
   private measureBytes(value: T, key: string): number {
@@ -505,18 +753,127 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     return measured;
   }
 
+  private unlinkSieve(entry: MemoryEntry<T>): void {
+    if (this.sieveHand === entry) {
+      this.sieveHand = entry.prev !== null ? entry.prev : this.sieveTail === entry ? null : this.sieveTail;
+    }
+    if (entry.prev !== null) {
+      entry.prev.next = entry.next;
+    } else if (this.sieveHead === entry) {
+      this.sieveHead = entry.next;
+    }
+    if (entry.next !== null) {
+      entry.next.prev = entry.prev;
+    } else if (this.sieveTail === entry) {
+      this.sieveTail = entry.prev;
+    }
+    entry.prev = null;
+    entry.next = null;
+  }
+
+  private evictSieve(): boolean {
+    if (this.sieveTail === null) {
+      return false;
+    }
+    let current = this.sieveHand ?? this.sieveTail;
+    while (current.visited) {
+      current.visited = false;
+      current = current.prev ?? this.sieveTail;
+    }
+    const nextHand = current.prev;
+    this.deleteEntry(current.key, current);
+    this.sieveHand = nextHand ?? this.sieveTail;
+    return true;
+  }
+
+  private evictS3Fifo(): boolean {
+    const smallOver =
+      this.s3Small.size > this.s3SmallMaxEntries ||
+      (this.maxBytes !== Number.POSITIVE_INFINITY && this.s3SmallBytes > this.s3SmallMaxBytes);
+    if (this.s3Small.size > 0 && (smallOver || this.s3Main.size === 0)) {
+      return this.evictS3Small();
+    }
+    return this.evictS3Main();
+  }
+
+  private evictS3Small(): boolean {
+    while (this.s3Small.size > 0) {
+      const oldest = this.s3Small.entries().next().value as [string, MemoryEntry<T>];
+      const [key, entry] = oldest;
+      if (entry.freq > 0) {
+        this.s3Small.delete(key);
+        this.s3SmallBytes = Math.max(0, this.s3SmallBytes - entry.bytes);
+        entry.queue = 1;
+        entry.freq = 0;
+        this.s3Main.set(key, entry);
+        // Promoting from Small into Main does not reduce total occupancy yet;
+        // continue until an unvisited entry is actually evicted from Main or Small.
+        const mainCap = Math.max(1, this.maxEntries - this.s3SmallMaxEntries);
+        if (this.s3Main.size > mainCap) {
+          this.evictS3Main();
+          return true;
+        }
+        continue;
+      }
+      this.deleteEntry(key, entry);
+      const ghostCap = Math.min(this.maxEntries, Math.max(16, this.entries.size));
+      if (this.s3Ghost.size >= ghostCap) {
+        const oldestGhost = this.s3Ghost.keys().next().value as string | undefined;
+        if (oldestGhost !== undefined) {
+          this.s3Ghost.delete(oldestGhost);
+        }
+      }
+      this.s3Ghost.set(key, true);
+      return true;
+    }
+    return this.evictS3Main();
+  }
+
+  private evictS3Main(): boolean {
+    while (this.s3Main.size > 0) {
+      const oldest = this.s3Main.entries().next().value as [string, MemoryEntry<T>];
+      const [key, entry] = oldest;
+      if (entry.freq > 0) {
+        entry.freq -= 1;
+        this.s3Main.delete(key);
+        this.s3Main.set(key, entry);
+        continue;
+      }
+      this.deleteEntry(key, entry);
+      return true;
+    }
+    return false;
+  }
+
   private deleteEntry(key: string, entry: MemoryEntry<T>): void {
     this.entries.delete(key);
     this.currentBytes = Math.max(0, this.currentBytes - entry.bytes);
+    if (this.isSieve) {
+      this.unlinkSieve(entry);
+    } else if (this.isS3Fifo) {
+      if (entry.queue === 0) {
+        this.s3Small.delete(key);
+        this.s3SmallBytes = Math.max(0, this.s3SmallBytes - entry.bytes);
+      } else {
+        this.s3Main.delete(key);
+      }
+    }
   }
 
-  private removeExpired(): void {
-    const now = Date.now();
+  private removeExpired(now: number): void {
+    // O(1) skip when no entry in the cache can possibly be expired yet.
+    if (now < this.minExpiresAt) {
+      return;
+    }
+    let nextMin = Number.POSITIVE_INFINITY;
     for (const [key, entry] of this.entries) {
       if (entry.expiresAt <= now) {
         this.deleteEntry(key, entry);
+      } else if (entry.expiresAt < nextMin) {
+        nextMin = entry.expiresAt;
       }
     }
+    this.minExpiresAt = nextMin;
   }
 }
 
@@ -547,7 +904,12 @@ export class StampedeShield<T> {
     this.singleFlight = singleFlightInstance;
   }
 
-  /** Returns a plain snapshot of lifetime cache telemetry counters. */
+  /**
+   * Returns a plain snapshot of lifetime cache telemetry counters.
+   *
+   * @returns Copy of `ShieldStats` (`freshHits`, `staleHits`, `misses`,
+   *   `backgroundRefreshes`, `backgroundErrors`, `cacheErrors`, and `hitRatio`).
+   */
   getStats(): ShieldStats {
     const total = this.freshHits + this.staleHits + this.misses;
     return {
@@ -561,7 +923,10 @@ export class StampedeShield<T> {
     };
   }
 
-  /** Resets lifetime cache telemetry counters without disturbing cache state or in-flight work. */
+  /**
+   * Resets all lifetime cache telemetry counters to `0` without disturbing
+   * cached entries or in-flight work.
+   */
   resetStats(): void {
     this.freshHits = 0;
     this.staleHits = 0;
@@ -576,33 +941,145 @@ export class StampedeShield<T> {
    * one coalesced background refresh when XFetch fires or the entry is stale,
    * or coalesces a cold/expired foreground load through `SingleFlight`.
    */
-  async getOrSet(
+  getOrSet(
     key: string,
     loader: ShieldLoader<T>,
     options: ShieldOptions<T> = {},
   ): Promise<T> {
-    const result = await this.getOrSetWithMeta(key, loader, options);
-    return result.value;
+    try {
+      this.validateOptions(options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return Promise.reject(getCallerAbortReason(signal));
+    }
+
+    // Zero-allocation synchronous fresh-hit fast path for MemoryCacheAdapter / Tiered L1 hits.
+    let raw: MaybePromise<ShieldEnvelope<T> | null | undefined>;
+    try {
+      raw = this.cache.get(key);
+    } catch (error) {
+      if (options.onCacheError === undefined) {
+        return Promise.reject(error);
+      }
+      return this.resolveAfterSyncCacheError(key, loader, options, error).then((r) => r.value);
+    }
+
+    if (!isThenable(raw)) {
+      if (raw !== null && raw !== undefined) {
+        const now = Date.now();
+        if (now < raw.expiry) {
+          const beta = options.beta ?? DEFAULT_BETA;
+          if (beta > 0 && this.shouldTriggerXFetch(now, raw.deltaMs, beta, raw.expiry)) {
+            this.ensureBackgroundRefresh(key, loader, this.normalizeOptions(options));
+          }
+          this.freshHits += 1;
+          const clone = options.clone;
+          return Promise.resolve(
+            clone === undefined || clone === false ? raw.value : cloneValue(raw.value, clone),
+          );
+        }
+      }
+      return this.resolveWithEnvelope(key, loader, this.normalizeOptions(options), raw, false)
+        .then((r) => r.value);
+    }
+
+    return this.resolveAfterAsyncGet(key, loader, this.normalizeOptions(options), raw)
+      .then((r) => r.value);
   }
 
   /**
    * Executes `getOrSet` and returns cache telemetry (`status`, `revalidated`,
    * `shared`, `coalescedCount`, `cacheError`) alongside the resolved value.
    */
-  async getOrSetWithMeta(
+  getOrSetWithMeta(
     key: string,
     loader: ShieldLoader<T>,
     options: ShieldOptions<T> = {},
   ): Promise<ShieldResult<T>> {
+    try {
+      this.validateOptions(options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    const signal = options.signal;
+    if (signal?.aborted) {
+      return Promise.reject(getCallerAbortReason(signal));
+    }
+
+    let raw: MaybePromise<ShieldEnvelope<T> | null | undefined>;
+    try {
+      raw = this.cache.get(key);
+    } catch (error) {
+      if (options.onCacheError === undefined) {
+        return Promise.reject(error);
+      }
+      return this.resolveAfterSyncCacheError(key, loader, options, error);
+    }
+
+    if (!isThenable(raw)) {
+      if (raw !== null && raw !== undefined) {
+        const now = Date.now();
+        if (now < raw.expiry) {
+          const beta = options.beta ?? DEFAULT_BETA;
+          const revalidated =
+            beta > 0 && this.shouldTriggerXFetch(now, raw.deltaMs, beta, raw.expiry)
+              ? this.ensureBackgroundRefresh(key, loader, this.normalizeOptions(options)).initiated
+              : false;
+          this.freshHits += 1;
+          const clone = options.clone;
+          return Promise.resolve({
+            value: clone === undefined || clone === false ? raw.value : cloneValue(raw.value, clone),
+            status: 'fresh',
+            revalidated,
+            shared: false,
+            coalescedCount: 0,
+            cacheError: false,
+          });
+        }
+      }
+      return this.resolveWithEnvelope(key, loader, this.normalizeOptions(options), raw, false);
+    }
+
+    return this.resolveAfterAsyncGet(key, loader, this.normalizeOptions(options), raw);
+  }
+
+  private shouldTriggerXFetch(now: number, deltaMs: number, beta: number, expiry: number): boolean {
+    // Clamp Math.random() away from 0 so Math.log() never returns -Infinity,
+    // and clamp deltaMs >= 1 so 0 * -Infinity never evaluates to NaN.
+    const safeRandom = Math.max(Number.EPSILON, Math.random());
+    const safeDelta = Math.max(1, deltaMs);
+    return now - safeDelta * beta * Math.log(safeRandom) >= expiry;
+  }
+
+  private async resolveAfterSyncCacheError(
+    key: string,
+    loader: ShieldLoader<T>,
+    options: ShieldOptions<T>,
+    error: unknown,
+  ): Promise<ShieldResult<T>> {
     const normalized = this.normalizeOptions(options);
+    await this.reportCacheError(error, 'get', key, normalized.onCacheError!);
     if (normalized.signal?.aborted) {
       throw getCallerAbortReason(normalized.signal);
     }
+    return this.resolveWithEnvelope(key, loader, normalized, undefined, true);
+  }
 
+  private async resolveAfterAsyncGet(
+    key: string,
+    loader: ShieldLoader<T>,
+    normalized: NormalizedShieldOptions<T>,
+    pendingGet: PromiseLike<ShieldEnvelope<T> | null | undefined>,
+  ): Promise<ShieldResult<T>> {
     let envelope: ShieldEnvelope<T> | null | undefined;
     let cacheReadError = false;
     try {
-      envelope = await this.cache.get(key);
+      envelope = await pendingGet;
     } catch (error) {
       if (normalized.onCacheError === undefined) {
         throw error;
@@ -615,16 +1092,23 @@ export class StampedeShield<T> {
       throw getCallerAbortReason(normalized.signal);
     }
 
+    return this.resolveWithEnvelope(key, loader, normalized, envelope, cacheReadError);
+  }
+
+  private async resolveWithEnvelope(
+    key: string,
+    loader: ShieldLoader<T>,
+    normalized: NormalizedShieldOptions<T>,
+    envelope: ShieldEnvelope<T> | null | undefined,
+    cacheReadError: boolean,
+  ): Promise<ShieldResult<T>> {
     const now = Date.now();
 
     if (envelope !== null && envelope !== undefined) {
       if (now < envelope.expiry) {
-        // Clamp Math.random() away from 0 so Math.log() never returns -Infinity,
-        // and clamp deltaMs >= 1 so 0 * -Infinity never evaluates to NaN.
-        const safeRandom = Math.max(Number.EPSILON, Math.random());
-        const safeDelta  = Math.max(1, envelope.deltaMs);
         const shouldRefresh =
-          now - safeDelta * normalized.beta * Math.log(safeRandom) >= envelope.expiry;
+          normalized.beta > 0 &&
+          this.shouldTriggerXFetch(now, envelope.deltaMs, normalized.beta, envelope.expiry);
 
         const { initiated: revalidated } = shouldRefresh
           ? this.ensureBackgroundRefresh(key, loader, normalized)
@@ -697,35 +1181,51 @@ export class StampedeShield<T> {
     };
   }
 
-  private normalizeOptions(options: ShieldOptions<T>): NormalizedShieldOptions<T> {
-    const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
-    const staleTtlMs = options.staleTtlMs ?? DEFAULT_STALE_TTL_MS;
-    const beta = options.beta ?? DEFAULT_BETA;
+  private validateOptions(options: ShieldOptions<T>): void {
+    const ttlMs = options.ttlMs;
+    const staleTtlMs = options.staleTtlMs;
+    const beta = options.beta;
 
-    // Static ttlMs is validated eagerly; function form is validated lazily in loadAndStore.
-    if (typeof ttlMs === 'number') {
-      validateNonNegativeDuration('ttlMs', ttlMs);
-    } else if (typeof ttlMs !== 'function') {
-      throw new TypeError('ttlMs must be a number or a function returning a number');
+    if (ttlMs !== undefined) {
+      if (typeof ttlMs === 'number') {
+        if (!Number.isFinite(ttlMs) || ttlMs < 0) {
+          throw new RangeError('ttlMs must be a finite, non-negative number');
+        }
+      } else if (typeof ttlMs !== 'function') {
+        throw new TypeError('ttlMs must be a number or a function returning a number');
+      }
     }
 
-    validateNonNegativeDuration('staleTtlMs', staleTtlMs);
-    validateNonNegativeDuration('softTimeoutMs', options.softTimeoutMs);
-    validateNonNegativeDuration('timeoutMs', options.timeoutMs);
-    validateNonNegativeDuration('maxFlightWindowMs', options.maxFlightWindowMs);
+    if (staleTtlMs !== undefined && (!Number.isFinite(staleTtlMs) || staleTtlMs < 0)) {
+      throw new RangeError('staleTtlMs must be a finite, non-negative number');
+    }
 
-    if (!Number.isFinite(beta) || beta < 0) {
+    if (options.softTimeoutMs !== undefined && (!Number.isFinite(options.softTimeoutMs) || options.softTimeoutMs < 0)) {
+      throw new RangeError('softTimeoutMs must be a finite, non-negative number');
+    }
+
+    if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0)) {
+      throw new RangeError('timeoutMs must be a finite, non-negative number');
+    }
+
+    if (options.maxFlightWindowMs !== undefined && (!Number.isFinite(options.maxFlightWindowMs) || options.maxFlightWindowMs < 0)) {
+      throw new RangeError('maxFlightWindowMs must be a finite, non-negative number');
+    }
+
+    if (beta !== undefined && (!Number.isFinite(beta) || beta < 0)) {
       throw new RangeError('beta must be a finite, non-negative number');
     }
 
-    if (typeof ttlMs === 'number' && !Number.isFinite(ttlMs + staleTtlMs)) {
+    if (typeof ttlMs === 'number' && staleTtlMs !== undefined && !Number.isFinite(ttlMs + staleTtlMs)) {
       throw new RangeError('ttlMs + staleTtlMs must be finite');
     }
+  }
 
+  private normalizeOptions(options: ShieldOptions<T>): NormalizedShieldOptions<T> {
     return {
-      ttlMs,
-      staleTtlMs,
-      beta,
+      ttlMs: options.ttlMs ?? DEFAULT_TTL_MS,
+      staleTtlMs: options.staleTtlMs ?? DEFAULT_STALE_TTL_MS,
+      beta: options.beta ?? DEFAULT_BETA,
       softTimeoutMs: options.softTimeoutMs,
       timeoutMs: options.timeoutMs,
       maxFlightWindowMs: options.maxFlightWindowMs,
@@ -858,6 +1358,10 @@ export class StampedeShield<T> {
    * await shield.softPurge(`product:${id}`);
    * // next read returns stale instantly, refreshes once in background
    * ```
+   *
+   * @param key - Cache key to mark stale while preserving its `staleExpiry` window.
+   * @param options - Optional `{ onCacheError }` hook to fail open on cache adapter errors.
+   * @throws Propagates adapter errors when `options?.onCacheError` is not provided.
    */
   async softPurge(
     key: string,
@@ -932,7 +1436,7 @@ export class StampedeShield<T> {
     key: string,
     loader: ShieldLoader<T>,
     options: NormalizedShieldOptions<T>,
-  ): { initiated: boolean; promise?: Promise<LoadOutcome<T>> } {
+  ): { initiated: boolean; promise?: Promise<LoadOutcome<T>> | undefined } {
     if (this.backgroundRefreshes.has(key)) {
       return {
         initiated: false,

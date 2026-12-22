@@ -27,6 +27,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Added `getStats()` and `resetStats()` on `SingleFlight` (`SingleFlightStats`) and `StampedeShield` (`ShieldStats`).
 - **Batch concurrency cap ([#16](https://github.com/mayankcodes-dev/flight-shield/issues/16), [#20](https://github.com/mayankcodes-dev/flight-shield/pull/20), thanks [@Tejaa11](https://github.com/Tejaa11)):**
   - Added `maxConcurrentBatches` FIFO semaphore on `BatchFlight`.
+- **Research-backed eviction, adaptive batching & fail-fast resilience:**
+  - Added pluggable `evictionPolicy: 'lru' | 'sieve' | 's3-fifo'` on `MemoryCacheAdapter` — implementing **SIEVE** (Zhang et al., USENIX NSDI 2024) and **S3-FIFO** (Yang et al., ACM SOSP 2023) with O(1) `minExpiresAt` lazy-expiry skipping and zero `Map` mutation on hits.
+  - Added optional `circuitBreaker: { failureThreshold, cooldownMs }` and `isL2CircuitOpen` on `TieredCacheAdapter` (fail-fast degradation with a single half-open probe, *The Tail at Scale*, CACM 2013) plus synchronous L1 hit fast paths.
+  - Added optional `coalesceInFlight` (in-flight key deduplication across already-flushed batches) and `targetLatencyMs` / `effectiveMaxBatchSize` (**Clipper** AIMD adaptive batch sizing, Crankshaw et al., USENIX NSDI 2017) on `BatchFlight`.
+  - Added runtime-safe `globalThis.Buffer.byteLength` UTF-8 sizing (pure-JS fallback retained for Edge/Workers; zero `node:*` imports), lazy `WeakSet` allocation in byte estimation and `serializeKey()` primitive fast paths, and plain-path fast canonicalization in `flight-shield/http`.
+  - Documented all 7 researched CS papers (distinguishing implemented/compliant, partial, and benchmarked-only W-TinyLFU) and exact RFC 9111 / WHATWG standards compliance across `README.md`, `AGENTS.md`, and `llms.txt`.
 
 ### Fixed
 

@@ -10,6 +10,7 @@ node examples/03-n-plus-one-batching.mjs
 node examples/04-redis-fail-open-and-meta.mjs
 node examples/05-http-server-redis.mjs
 node examples/06-tiered-cache-and-stats.mjs
+node examples/07-edge-web-and-hono.mjs
 ```
 
 ## Included Scripts
@@ -22,5 +23,6 @@ node examples/06-tiered-cache-and-stats.mjs
 | [04-redis-fail-open-and-meta.mjs](./04-redis-fail-open-and-meta.mjs) | `createRedisAdapter()` + fail-open `onCacheError` fallback + `getOrSetWithMeta()` telemetry |
 | [05-http-server-redis.mjs](./05-http-server-redis.mjs) | `flight-shield/http` + loopback `node:http` + `createRedisAdapter()` + `X-Cache` headers + `PATCH` `softPurge()` + fail-open Redis outage |
 | [06-tiered-cache-and-stats.mjs](./06-tiered-cache-and-stats.mjs) | `TieredCacheAdapter` (L1 `MemoryCacheAdapter` with `maxBytes` + L2 Redis) + `softTimeoutMs` + `getStats()` |
+| [07-edge-web-and-hono.mjs](./07-edge-web-and-hono.mjs) | Worker and Hono handlers serving stale responses while `waitUntil` tracks a tiered cache refresh |
 
 See the main [README](../README.md#reference) for full Next.js App Router (`unstable_after`), Cloudflare Workers (`ctx.waitUntil`), Hono, Express, Fastify, Bun, Deno, and GraphQL context patterns.

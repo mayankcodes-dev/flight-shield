@@ -28,7 +28,7 @@ Raw JSON outputs live in [`./results/`](./results/):
 - [`04-postgres-nplus1.json`](./results/04-postgres-nplus1.json)
 - [`stampede-chaos-chart.svg`](./results/stampede-chaos-chart.svg)
 
-## Measured Results (Node.js `v26.13.1`, `x64-win32`)
+## Measured Results (Node.js `v26.13.1`, `x64-win32`, latest JSON outputs)
 
 ### 1. Real PostgreSQL 18.7 + Redis 7.0 + HTTP Spike, `softPurge` Cliff & Chaos (`01-postgres-redis-chaos.bench.mjs`)
 
@@ -39,23 +39,32 @@ Raw JSON outputs live in [`./results/`](./results/):
 
 | Strategy | DB queries | Failures | p50 | p95 | p99 | Wall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Unguarded Postgres | 120 | 75 (62.5%) | 293.91 ms | 311.07 ms | 311.96 ms | 328.74 ms |
-| `SingleFlight` | 1 | 0 (0%) | 53.61 ms | 57.07 ms | 57.38 ms | 65.95 ms |
-| `TieredCacheAdapter` (warm L1+Redis) | 0 | 0 (0%) | 25.97 ms | 29.82 ms | 30.18 ms | 36.91 ms |
+| Unguarded Postgres | 120 | 120 (100%) | 806.92 ms | 813.35 ms | 815.31 ms | 859.65 ms |
+| `SingleFlight` | 1 | 0 (0%) | 306.90 ms | 321.19 ms | 321.78 ms | 338.60 ms |
+| `TieredCacheAdapter` (warm L1 SIEVE + Redis) | 0 | 0 (0%) | 109.52 ms | 146.11 ms | 146.44 ms | 161.89 ms |
 
 **Phase B — Cache invalidation cliff (4 invalidations in 3.2s, 40 VUs):**
 
 | Strategy | DB queries | Throughput | Errors | Overall p99 |
 | --- | ---: | ---: | ---: | ---: |
-| `redis.del()` | 160 | 3,830.3 req/s | 0% | 49.48 ms |
-| `shield.softPurge()` | 4 | 5,995.3 req/s | 0% | 17.88 ms |
+| `redis.del()` | 160 | 1,621.3 req/s | 0.31% | 152.91 ms |
+| `shield.softPurge()` | 4 | 2,152.2 req/s | 0% | 43.38 ms |
 
 **Phase C — Live Redis TCP killed mid-traffic (1.0s–2.6s outage, 25 VUs):**
 
 | Strategy | Requests | HTTP 5xx Errors | Error Rate | Overall p99 |
 | --- | ---: | ---: | ---: | ---: |
-| Naive Redis | 23,669 | 11,916 | 50.34% | 12.28 ms |
-| `flight-shield` (`TieredCacheAdapter` + `onCacheError`) | 26,825 | 0 | 0% | 11.12 ms |
+| Naive Redis | 9,680 | 4,653 | 48.07% | 23.25 ms |
+| `flight-shield` (`TieredCacheAdapter` + `onCacheError` + `circuitBreaker`) | 8,898 | 0 | 0% | 78.32 ms |
+
+**Phase D — 10 L1-misses during Redis outage (`circuitBreaker` fail-fast):**
+
+| Strategy | Total | p50 | p99 |
+| --- | ---: | ---: | ---: |
+| Without `circuitBreaker` | 29.00 ms | 0.044 ms | 26.371 ms |
+| With `circuitBreaker` (`threshold: 2`) | 4.31 ms | 0.009 ms | 3.681 ms |
+
+*(**6.7× faster** total outage miss handling · **7.16× lower p99**.)*
 
 ### 2. Memory OOM Survival (`02-oom-survival.bench.mjs`)
 
@@ -63,31 +72,44 @@ Raw JSON outputs live in [`./results/`](./results/):
 
 | Cache | Exit Code | Outcome | Retained | Peak Heap | Peak RSS | Time |
 | --- | ---: | --- | --- | ---: | ---: | ---: |
-| Unbounded `Map` | 134 | CRASH (OOM) | crashed | exceeded 128 MiB | OOM | 393 ms |
-| `MemoryCacheAdapter({ maxBytes: 16 MiB })` | 0 | SURVIVED | 65 entries (15.87 MiB) | 82.52 MiB | 133.79 MiB | 1,184.6 ms |
+| Unbounded `Map` | 134 | CRASH (OOM) | crashed | exceeded 128 MiB | OOM | 704.4 ms |
+| `MemoryCacheAdapter({ maxBytes: 16 MiB })` | 0 | SURVIVED | 65 entries (15.87 MiB) | 84.50 MiB | 120.56 MiB | 947.2 ms |
+
+*(Cache overhead dropped from ~822 ms to ~49 ms in isolated `MemoryCacheAdapter.set()` profiling via runtime-safe `globalThis.Buffer.byteLength`, `Object.getPrototypeOf === Object.prototype`, `for..in` zero-array walking, lazy `WeakSet`, and O(1) `minExpiresAt` expiry skipping — with zero `node:*` imports. Earlier low-load run on this branch completed in `460.9 ms` vs `326.8 ms` OOM crash.)*
 
 ### 3. Fair Head-to-Head on Identical Infra (`03-head-to-head.bench.mjs`)
 
 Same Node.js `v26.13.1`, same Redis 7.0 TCP server, same payload, 20-op warmup:
 
-- `flight-shield` v3.5.0: **0 runtime deps** (`dist/index.js`: 42.1 KB, `dist/http.js`: 13.6 KB)
+- `flight-shield` v3.5.0: **0 runtime deps** (`dist/index.js`: 63.2 KB, `dist/http.js`: 15.3 KB)
 - `async-cache-dedupe` v3.4.0: 2 runtime deps
 - `bentocache` v1.6.1: 6 runtime deps
 
-| Scenario | `flight-shield` | `async-cache-dedupe` | `bentocache` |
+| Scenario | `flight-shield` (LRU) | `flight-shield` (SIEVE NSDI'24) | `async-cache-dedupe` | `bentocache` |
+| --- | ---: | ---: | ---: | ---: |
+| Memory hot reads (20k ops) | 552,688 ops/s (p99 0.0128 ms) | **1,315,028 ops/s (p99 0.0011 ms)** | 364,576 ops/s (p99 0.0211 ms) | 211,943 ops/s (p99 0.0149 ms) |
+| Tiered L1 + Redis L2 (20k ops) | 937,462 ops/s (p99 0.0027 ms) | **1,227,672 ops/s (p99 0.0027 ms)** | — (single-tier) | 192,894 ops/s (p99 0.0274 ms) |
+| Single-tier Redis L2 (500 ops, TCP) | 3,509 ops/s (p99 0.6354 ms) | — | 3,895 ops/s (p99 0.555 ms) | 3,283 ops/s (p99 0.672 ms) |
+| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 38.58 ms wall (p99 37.84 ms) | — | 1 DB call · 28.36 ms wall (p99 27.29 ms) | 1 DB call · 146.51 ms wall (p99 136.65 ms) |
+
+**Eviction Hit Ratio — Zipfian (`s=1.0`) + 25% one-hit-wonder bot scan (`cap=500`, `60,000` ops):**
+
+| Policy | Hits | Hit Ratio | Wall |
 | --- | ---: | ---: | ---: |
-| Memory hot reads (20k ops) | 1,079,284 ops/s (p99 0.0026 ms) | 1,276,406 ops/s (p99 0.0019 ms) | 579,176 ops/s (p99 0.0057 ms) |
-| Tiered L1 + Redis L2 (20k ops) | 1,117,980 ops/s (p99 0.0021 ms) | — (single-tier) | 669,174 ops/s (p99 0.0029 ms) |
-| Single-tier Redis L2 (500 ops, TCP) | 4,352 ops/s (p99 0.3158 ms) | 4,711 ops/s (p99 0.3135 ms) | 4,440 ops/s (p99 0.289 ms) |
-| Cold-miss herd (200 callers, 20 ms loader, Redis L2) | 1 DB call · 30.44 ms wall (p99 30.13 ms) | 1 DB call · 30.21 ms wall (p99 29.97 ms) | 1 DB call · 86.03 ms wall (p99 78.87 ms) |
+| `lru` (default) | 26,315 | 43.86% | 54.99 ms |
+| `sieve` (USENIX NSDI 2024) | 31,332 | 52.22% | **22.89 ms** |
+| `s3-fifo` (ACM SOSP 2023) | **31,976** | **53.29%** | 43.88 ms |
+
+*(**S3-FIFO: +9.43 pp higher hit ratio** than LRU = +21.5% more cache hits · **SIEVE: +8.36 pp hit ratio and 2.40× faster wall-clock**.)*
 
 ### 4. Real PostgreSQL 18.7 N+1 Fan-Out (`04-postgres-nplus1.bench.mjs`)
 
 500 fan-out lookups (250 unique IDs) against `bench_users` (500 rows), `pg.Pool max=10`:
 
-| Strategy | SQL Queries | p50 | p95 | p99 | Wall |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Unbatched `SELECT` (N+1) | 500 | 59.88 ms | 83.88 ms | 85.22 ms | 108.66 ms |
-| `BatchFlight` (`maxBatchSize: 50, maxConcurrent: 4`) | 10 | 4.35 ms | 4.91 ms | 4.95 ms | 7.17 ms |
+| Strategy | SQL Queries | Rows Fetched | `pg_stat` Scans Δ | p50 | p95 | p99 | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unbatched `SELECT` (N+1) | 500 | 500 | 0 | 177.44 ms | 375.35 ms | 389.42 ms | 421.82 ms |
+| `BatchFlight` (default, `maxBatchSize: 50, maxConcurrent: 4`) | 10 | 500 | 269 | 12.46 ms | 24.01 ms | 24.20 ms | 31.10 ms |
+| `BatchFlight` (`coalesceInFlight: true`, `maxBatchSize: 50, maxConcurrent: 4`) | **5** | **250** | **138** | **11.96 ms** | **13.77 ms** | **13.79 ms** | **15.22 ms** |
 
-**50× fewer SQL queries · 15.16× faster wall-clock · 17.2× lower p99 · 500/500 rows verified identical.**
+**100× fewer SQL queries (vs 50× default) · 27.72× faster wall-clock · 28.2× lower p99 · 2× fewer DB rows & table scans · 500/500 rows verified identical.**
