@@ -1016,3 +1016,68 @@ describe('flight-shield/http unit tests', () => {
     expect(originCalls).toBe(1);
   });
 });
+
+describe('withWebShield uncacheable responses', () => {
+  it('keeps set-cookie on a no-store response returned to the caller', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const handler = withWebShield(shield, async () =>
+      new Response('ok', {
+        status: 200,
+        headers: { 'set-cookie': 'sid=secret; HttpOnly', 'cache-control': 'no-store' },
+      }),
+    );
+
+    const res = await handler(new Request('https://example.com/session'));
+
+    expect(res.headers.get('set-cookie')).toBe('sid=secret; HttpOnly');
+  });
+});
+
+describe('withWebShield no-store passthrough', () => {
+  it('delivers a no-store set-cookie only to the caller that produced it', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let originCalls = 0;
+    const handler = withWebShield(shield, async () => {
+      originCalls += 1;
+      await gate;
+      return new Response('ok', {
+        status: 200,
+        headers: { 'set-cookie': 'sid=alice; HttpOnly', 'cache-control': 'no-store' },
+      });
+    });
+
+    const leader = handler(new Request('https://example.com/session'));
+    const waiter = handler(new Request('https://example.com/session'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+    const [leaderRes, waiterRes] = await Promise.all([leader, waiter]);
+
+    expect(originCalls).toBe(1);
+    expect(leaderRes.headers.get('set-cookie')).toBe('sid=alice; HttpOnly');
+    expect(waiterRes.headers.get('set-cookie')).toBeNull();
+  });
+
+  it('keeps content-encoding and the exact body bytes on a no-store response', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    const payload = new Uint8Array([0x1f, 0x8b, 0xff, 0x00, 0x6f, 0x6b]);
+    const handler = withWebShield(shield, async () =>
+      new Response(payload, {
+        status: 200,
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-encoding': 'gzip',
+          'cache-control': 'no-store',
+        },
+      }),
+    );
+
+    const res = await handler(new Request('https://example.com/encoded'));
+
+    expect(res.headers.get('content-encoding')).toBe('gzip');
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(payload);
+  });
+});
