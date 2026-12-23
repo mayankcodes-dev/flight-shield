@@ -319,18 +319,43 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
+interface CapturedResponse {
+  snapshot: CachedResponseSnapshot;
+  /**
+   * Set-Cookie headers of an uncacheable response. They stay with the caller
+   * whose loader produced them and are never written into the shared snapshot,
+   * so coalesced waiters cannot receive another caller's cookies.
+   */
+  leaderHeaders: Array<[string, string]>;
+}
+
 async function captureResponseSnapshot(
   response: Response,
   requestMethod: string,
   options: WebShieldOptions,
-): Promise<CachedResponseSnapshot> {
+): Promise<CapturedResponse> {
   const isHeadRequest = requestMethod.toUpperCase() === 'HEAD';
   const stripSet = new Set(
     (options.stripHeaders ?? DEFAULT_STRIP_HEADERS).map((h) => h.toLowerCase()),
   );
+  const shouldCache = options.shouldCacheResponse ?? defaultShouldCacheResponse;
+  const cacheable = shouldCache(response);
   const headers: Array<[string, string]> = [];
+  const leaderHeaders: Array<[string, string]> = [];
   response.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
+    if (!cacheable) {
+      // Uncacheable responses go back to the caller as-is: cookies stay per-caller
+      // and transport headers keep describing the bytes that are returned.
+      if (lower === 'set-cookie' || lower === 'set-cookie2') {
+        leaderHeaders.push([name, value]);
+        return;
+      }
+      if (ALWAYS_STRIP_ON_SNAPSHOT.has(lower)) {
+        headers.push([name, value]);
+        return;
+      }
+    }
     // Preserve Content-Length on HEAD responses since they carry no body and callers rely on it for metadata.
     const alwaysStrip =
       ALWAYS_STRIP_ON_SNAPSHOT.has(lower) && !(isHeadRequest && lower === 'content-length');
@@ -346,7 +371,10 @@ async function captureResponseSnapshot(
   let encoding: 'utf8' | 'base64' = 'utf8';
   if (!isNullBody) {
     const contentType = response.headers.get('content-type') ?? '';
-    if (isTextContentType(contentType)) {
+    // Uncacheable bodies are returned with their original Content-Length and
+    // Content-Encoding, so keep the exact bytes (UTF-8 decoding can drop a BOM or
+    // replace invalid bytes).
+    if (cacheable && isTextContentType(contentType)) {
       body = await response.text();
       encoding = 'utf8';
     } else {
@@ -364,12 +392,11 @@ async function captureResponseSnapshot(
     encoding,
   };
 
-  const shouldCache = options.shouldCacheResponse ?? defaultShouldCacheResponse;
-  if (!shouldCache(response)) {
+  if (!cacheable) {
     uncacheableSnapshots.add(snapshot);
   }
 
-  return snapshot;
+  return { snapshot, leaderHeaders };
 }
 
 function collectResponseHeaders<T>(
@@ -392,9 +419,16 @@ function buildResponseFromSnapshot(
   requestMethod: string,
   headerName: string,
   debugHeaders: boolean,
+  leaderHeaders: ReadonlyArray<[string, string]> = [],
 ): Response {
   const snapshot = result.value;
   const headers = new Headers(snapshot.headers);
+  // Per-caller cookies only go to the caller whose own loader ran ('miss'); coalesced waiters get none.
+  if (result.status === 'miss') {
+    for (const [name, value] of leaderHeaders) {
+      headers.append(name, value);
+    }
+  }
   for (const [name, value] of collectResponseHeaders(result, headerName, debugHeaders)) {
     headers.set(name, value);
   }
@@ -591,16 +625,19 @@ export function withWebShield<Args extends unknown[]>(
         ? options.key(request)
         : defaultHttpKey(request);
 
+    let leaderHeaders: Array<[string, string]> = [];
     const result = await shield.getOrSetWithMeta(
       key,
       async (loaderSignal) => {
         const response = await handler(requestWithSignal(request, loaderSignal), ...args);
-        return captureResponseSnapshot(response, method, options);
+        const captured = await captureResponseSnapshot(response, method, options);
+        leaderHeaders = captured.leaderHeaders;
+        return captured.snapshot;
       },
       resolveWebShieldOptions(request, options, args),
     );
 
-    return buildResponseFromSnapshot(result, method, headerName, debugHeaders);
+    return buildResponseFromSnapshot(result, method, headerName, debugHeaders, leaderHeaders);
   };
 }
 
@@ -659,6 +696,7 @@ export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
     }
 
     let returnedResponse: Response | undefined;
+    let leaderHeaders: Array<[string, string]> = [];
     const result = await shield.getOrSetWithMeta(
       key,
       async (loaderSignal) => {
@@ -674,18 +712,25 @@ export function withHonoShield<C extends HonoContextLike = HonoContextLike>(
           c.req.raw = previousRequest;
         }
         const producedRes = c.res;
-        const snapshot = await captureResponseSnapshot(producedRes, method, options);
+        const captured = await captureResponseSnapshot(producedRes, method, options);
+        leaderHeaders = captured.leaderHeaders;
         // Never cache untouched placeholder responses or a stale response written
         // back onto `c.res` when this middleware already returned early.
         if (producedRes === priorRes || producedRes === returnedResponse) {
-          uncacheableSnapshots.add(snapshot);
+          uncacheableSnapshots.add(captured.snapshot);
         }
-        return snapshot;
+        return captured.snapshot;
       },
       resolveWebShieldOptions(request, options, extraArgs),
     );
 
-    returnedResponse = buildResponseFromSnapshot(result, method, headerName, debugHeaders);
+    returnedResponse = buildResponseFromSnapshot(
+      result,
+      method,
+      headerName,
+      debugHeaders,
+      leaderHeaders,
+    );
     c.res = returnedResponse;
   };
 }
