@@ -85,7 +85,7 @@ import type {
 - `ShieldOptions<T>` extends `FlightOptions<T>`:
   - `ttlMs?: number | ((value: T) => number)` (default `60_000`)
   - `staleTtlMs?: number` (default `0`)
-  - `softTimeoutMs?: number` (stale-fallback race budget; serves fresh if loader succeeds in time, else serves stale while refresh continues)
+  - `softTimeoutMs?: number` (stale-fallback race budget; returns loaded value if refresh succeeds in time, with fresh status after a successful write or miss if caching was skipped or failed open; else serves stale while refresh continues)
   - `beta?: number` (default `1`, XFetch early expiry; `0` disables)
   - `shouldCache?: (value: T) => boolean`
   - `waitUntil?: (promise: Promise<unknown>) => void`

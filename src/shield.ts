@@ -41,7 +41,7 @@ export interface ShieldResult<T> {
   revalidated: boolean;
   /** `true` when multiple callers coalesced on an upstream foreground load (`status === 'miss'`). */
   shared: boolean;
-  /** Total callers coalesced onto the foreground flight (`0` on cache hits, `>= 1` on misses). */
+  /** Total callers coalesced onto a foreground flight (`0` if none, including background refreshes). */
   coalescedCount: number;
   /** `true` when a cache read or write errored and failed open via `onCacheError`. */
   cacheError: boolean;
@@ -55,7 +55,7 @@ export interface ShieldStats {
   freshHits: number;
   /** Requests served with `status: 'stale'`. */
   staleHits: number;
-  /** Requests served via cold/expired foreground upstream load (`status: 'miss'`). */
+  /** Requests served via an upstream load without a fresh cache result (`status: 'miss'`). */
   misses: number;
   /** Background SWR / XFetch refreshes initiated. */
   backgroundRefreshes: number;
@@ -185,7 +185,8 @@ export interface ShieldOptions<T> extends FlightOptions<T> {
    *
    * When set, `StampedeShield` starts (or joins) the coalesced refresh without
    * caller cancellation and waits up to `softTimeoutMs`. If the refresh succeeds
-   * within the budget, the fresh value is returned (`status: 'fresh'`). If the
+   * within the budget, the loaded value is returned (`status: 'fresh'` after a
+   * successful cache write; `'miss'` if caching was skipped or failed open). If the
    * refresh exceeds `softTimeoutMs` (or fails within the budget), the stale value
    * is returned immediately (`status: 'stale'`) while the refresh continues in the
    * background (`waitUntil` / `onBackgroundError`).
@@ -247,6 +248,7 @@ interface InflightLoadState {
 
 interface LoadOutcome<T> {
   value: T;
+  cacheWriteCompleted: boolean;
   cacheWriteError: boolean;
 }
 
@@ -1121,10 +1123,14 @@ export class StampedeShield<T> {
             normalized.signal,
           );
           if (outcome !== undefined) {
-            this.freshHits += 1;
+            if (outcome.cacheWriteCompleted) {
+              this.freshHits += 1;
+            } else {
+              this.misses += 1;
+            }
             return {
               value: cloneValue(outcome.value, normalized.clone),
-              status: 'fresh',
+              status: outcome.cacheWriteCompleted ? 'fresh' : 'miss',
               revalidated,
               shared: false,
               coalescedCount: 0,
@@ -1274,11 +1280,11 @@ export class StampedeShield<T> {
       // If softPurge ran while this load was in flight, avoid writing stale pre-purge
       // data back into the cache as fresh.
       if (loadState.purgeEpoch !== capturedEpoch) {
-        return { value, cacheWriteError: false };
+        return { value, cacheWriteCompleted: false, cacheWriteError: false };
       }
 
       if (options.shouldCache !== undefined && !options.shouldCache(value)) {
-        return { value, cacheWriteError: false };
+        return { value, cacheWriteCompleted: false, cacheWriteError: false };
       }
 
       const resolvedTtlMs = typeof options.ttlMs === 'function'
@@ -1288,7 +1294,7 @@ export class StampedeShield<T> {
       validateNonNegativeDuration('ttlMs (dynamic)', resolvedTtlMs);
 
       if (resolvedTtlMs === 0) {
-        return { value, cacheWriteError: false };
+        return { value, cacheWriteCompleted: false, cacheWriteError: false };
       }
 
       const expiry = Date.now() + resolvedTtlMs;
@@ -1300,20 +1306,20 @@ export class StampedeShield<T> {
       };
 
       if (loadState.purgeEpoch !== capturedEpoch) {
-        return { value, cacheWriteError: false };
+        return { value, cacheWriteCompleted: false, cacheWriteError: false };
       }
 
       loadState.writeSeq += 1;
 
       try {
         await this.cache.set(key, envelope, resolvedTtlMs + options.staleTtlMs);
-        return { value, cacheWriteError: false };
+        return { value, cacheWriteCompleted: true, cacheWriteError: false };
       } catch (error) {
         if (options.onCacheError === undefined) {
           throw error;
         }
         await this.reportCacheError(error, 'set', key, options.onCacheError);
-        return { value, cacheWriteError: true };
+        return { value, cacheWriteCompleted: false, cacheWriteError: true };
       }
     } finally {
       this.releaseKeyState(key, loadState);

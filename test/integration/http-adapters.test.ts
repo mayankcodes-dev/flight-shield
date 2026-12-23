@@ -263,6 +263,29 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
     },
   );
 
+  it('reports MISS instead of FRESH when a soft-timeout HTTP refresh is uncacheable', async () => {
+    const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
+    let body = 'old';
+    let cacheable = true;
+    const handler = withWebShield(
+      shield,
+      () => new Response(body),
+      {
+        key: 'uncacheable-refresh', ttlMs: 1_000, staleTtlMs: 60_000,
+        softTimeoutMs: 2_000, shouldCacheResponse: () => cacheable,
+      },
+    );
+    expect(await (await handler(new Request('https://example.test/'))).text()).toBe('old');
+    await shield.softPurge('uncacheable-refresh');
+    shield.resetStats();
+    body = 'new';
+    cacheable = false;
+    const response = await handler(new Request('https://example.test/'));
+    expect(await response.text()).toBe('new');
+    expect(response.headers.get('x-cache')).toBe('MISS');
+    expect(shield.getStats()).toMatchObject({ misses: 1, freshHits: 0 });
+  });
+
   it('does not abort the shared web handler when the first caller disconnects', async () => {
     const shield = new StampedeShield<CachedResponseSnapshot>(new MemoryCacheAdapter());
     let release!: () => void;
