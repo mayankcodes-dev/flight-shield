@@ -202,4 +202,20 @@ describe('serializeKey', () => {
     expect(serializeKey(new Number(1))).toBe(serializeKey(new Number(1)));
     expect(serializeKey(new Number(1))).toContain('boxed:number:1');
   });
+
+  it('regression #88: serializes distinct SharedArrayBuffer payloads without collision', () => {
+    const sab1 = new SharedArrayBuffer(4);
+    new Uint8Array(sab1).set([1, 2, 3, 4]);
+    const sab1Copy = new SharedArrayBuffer(4);
+    new Uint8Array(sab1Copy).set([1, 2, 3, 4]);
+    const sab2 = new SharedArrayBuffer(4);
+    new Uint8Array(sab2).set([9, 8, 7, 6]);
+    const ab = new Uint8Array([1, 2, 3, 4]).buffer;
+
+    expect(serializeKey(sab1)).toBe('sharedarraybuffer:[1,2,3,4]');
+    expect(serializeKey(sab1)).toBe(serializeKey(sab1Copy));
+    expect(serializeKey(sab1)).not.toBe(serializeKey(sab2));
+    expect(serializeKey(sab1)).not.toBe(serializeKey(ab));
+    expect(serializeKey(new SharedArrayBuffer(0))).toBe('sharedarraybuffer:[]');
+  });
 });

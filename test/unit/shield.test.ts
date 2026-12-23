@@ -458,6 +458,29 @@ describe('MemoryCacheAdapter', () => {
       1 + Buffer.byteLength('left', 'utf8') + Buffer.byteLength('x-idabc', 'utf8') + Buffer.byteLength('right', 'utf8'),
     );
   });
+
+  it('regression #88: accounts for SharedArrayBuffer.byteLength in maxBytes and byteSize', () => {
+    const mkEnv = <T,>(value: T) => ({
+      value,
+      deltaMs: 1,
+      expiry: Date.now() + 5_000,
+      staleExpiry: Date.now() + 10_000,
+    });
+
+    const limited = new MemoryCacheAdapter<unknown>({ maxBytes: 128 });
+    limited.set('big', mkEnv(new SharedArrayBuffer(1_024)), 5_000);
+    expect(limited.size).toBe(0);
+    expect(limited.byteSize).toBe(0);
+
+    const small = new SharedArrayBuffer(16);
+    limited.set('s', mkEnv(small), 5_000);
+    expect(limited.size).toBe(1);
+    expect(limited.byteSize).toBe(1 + 16);
+
+    limited.set('nested', mkEnv({ buf: new SharedArrayBuffer(20) }), 5_000);
+    expect(limited.size).toBe(2);
+    expect(limited.byteSize).toBe(1 + 16 + 6 + 3 + 20);
+  });
 });
 
 describe('StampedeShield', () => {

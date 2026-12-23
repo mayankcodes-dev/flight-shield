@@ -361,6 +361,9 @@ function estimateValueBytes(value: unknown, seen?: WeakSet<object>): number {
       if (value instanceof ArrayBuffer) {
         return value.byteLength;
       }
+      if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+        return value.byteLength;
+      }
       if (ArrayBuffer.isView(value)) {
         return value.byteLength;
       }

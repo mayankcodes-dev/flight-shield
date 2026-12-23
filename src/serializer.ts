@@ -139,6 +139,11 @@ function serializeObject(
     return `arraybuffer:[${Array.from(bytes).join(',')}]`;
   }
 
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+    const bytes = new Uint8Array(value);
+    return `sharedarraybuffer:[${Array.from(bytes).join(',')}]`;
+  }
+
   if (ArrayBuffer.isView(value)) {
     const tag = Object.prototype.toString.call(value).slice(8, -1).toLowerCase();
     const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
