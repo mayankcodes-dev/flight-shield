@@ -554,6 +554,25 @@ export class MemoryCacheAdapter<T> implements CacheAdapter<T> {
     return this.currentBytes;
   }
 
+  /** Check for a live entry without affecting the eviction policy. */
+  has(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (entry === undefined) {
+      return false;
+    }
+    if (entry.expiresAt <= Date.now()) {
+      this.deleteEntry(key, entry);
+      return false;
+    }
+    return true;
+  }
+
+  /** Return a snapshot of live keys in LRU-to-MRU order under lru, or insertion order under sieve and s3-fifo. */
+  keys(): string[] {
+    this.removeExpired(Date.now());
+    return Array.from(this.entries.keys());
+  }
+
   /**
    * Looks up `key` in memory, deleting and returning `undefined` if expired.
    *
