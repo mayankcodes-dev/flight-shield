@@ -1231,6 +1231,61 @@ describe('StampedeShield', () => {
     expect(cache.get('st')?.value).toBe('v5-completed');
   });
 
+  it.each(['softPurge', 'shouldCache', 'dynamic ttlMs', 'cache write failure'] as const)(
+    'reports an uncached soft-timeout refresh as a miss when %s prevents storage',
+    async (reason) => {
+      const cache = new MemoryCacheAdapter<string>();
+      const shield = new StampedeShield(cache);
+      await shield.getOrSet('k', async () => 'old', { ttlMs: 1_000, staleTtlMs: 60_000 });
+      await shield.softPurge('k');
+      shield.resetStats();
+      const onCacheError = vi.fn();
+      if (reason === 'cache write failure') {
+        vi.spyOn(cache, 'set').mockImplementationOnce(() => { throw new Error('write failed'); });
+      }
+      const result = await shield.getOrSetWithMeta('k', async () => {
+        if (reason === 'softPurge') await shield.softPurge('k');
+        return 'new';
+      }, {
+        ttlMs: reason === 'dynamic ttlMs' ? () => 0 : 1_000,
+        staleTtlMs: 60_000,
+        softTimeoutMs: 2_000,
+        shouldCache: () => reason !== 'shouldCache',
+        onCacheError,
+      });
+      expect(result).toEqual({
+        value: 'new', status: 'miss', revalidated: true, shared: false,
+        coalescedCount: 0, cacheError: reason === 'cache write failure',
+      });
+      expect(shield.getStats()).toMatchObject({ freshHits: 0, staleHits: 0, misses: 1, hitRatio: 0 });
+      expect(cache.get('k')?.value).toBe('old');
+      expect(onCacheError).toHaveBeenCalledTimes(reason === 'cache write failure' ? 1 : 0);
+    },
+  );
+
+  it('counts each waiting caller as a miss for a shared uncached soft-timeout refresh', async () => {
+    const cache = new MemoryCacheAdapter<string>();
+    const shield = new StampedeShield(cache);
+    await shield.getOrSet('k', async () => 'old', { ttlMs: 1_000, staleTtlMs: 60_000 });
+    await shield.softPurge('k');
+    shield.resetStats();
+    let release!: (value: string) => void;
+    const gate = new Promise<string>((resolve) => { release = resolve; });
+    const loader = vi.fn(() => gate);
+    const options = { ttlMs: 1_000, staleTtlMs: 60_000, softTimeoutMs: 2_000, shouldCache: () => false };
+    const first = shield.getOrSetWithMeta('k', loader, options);
+    const second = shield.getOrSetWithMeta('k', loader, options);
+    release('new');
+    const results = await Promise.all([first, second]);
+    expect(loader).toHaveBeenCalledOnce();
+    expect(results.map(({ status, value, revalidated }) => ({ status, value, revalidated }))).toEqual([
+      { status: 'miss', value: 'new', revalidated: true },
+      { status: 'miss', value: 'new', revalidated: false },
+    ]);
+    expect(shield.getStats()).toMatchObject({ freshHits: 0, staleHits: 0, misses: 2, hitRatio: 0 });
+    expect(cache.get('k')?.value).toBe('old');
+  });
+
   it('regression #30: softPurge awaiting cache.get() never overwrites a newer fresh write', async () => {
     const backing = new MemoryCacheAdapter<string>();
     let releaseStaleGet!: () => void;

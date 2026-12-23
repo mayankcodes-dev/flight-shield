@@ -213,7 +213,7 @@ class StampedeShield<T> {
 |---|---|---|---|
 | `ttlMs` | `number \| ((value: T) => number)` | `60_000` | Fresh lifetime in ms. Function form computes TTL after `loader` resolves; returning `0` skips caching; returning negative or non-finite throws `RangeError`. |
 | `staleTtlMs` | `number` | `0` | Additional stale-serving window in ms after `ttlMs`. Total store lifetime passed to `CacheAdapter.set` is `resolvedTtlMs + staleTtlMs`. |
-| `softTimeoutMs` | `number` | `undefined` | Soft latency budget (ms) for stale entries. Waits up to `softTimeoutMs` for a coalesced refresh to return fresh data; if slow or failing, serves stale immediately while the refresh continues in background (`waitUntil` / `onBackgroundError`). |
+| `softTimeoutMs` | `number` | `undefined` | Soft latency budget (ms) for stale entries. Waits up to `softTimeoutMs` for a coalesced refresh; the loaded value is `fresh` on a successful cache write, or `miss` if caching is skipped or fails open. If slow or failing, serves stale immediately while the refresh continues in background (`waitUntil` / `onBackgroundError`). |
 | `beta` | `number` | `1` | XFetch aggressiveness (`0` disables probabilistic early refresh). Finite and `>= 0`. |
 | `shouldCache` | `(value: T) => boolean` | `undefined` | Evaluated after `loader` resolves. Returning `false` returns `value` to callers without storing it in `cache`. |
 | `waitUntil` | `(promise: Promise<unknown>) => void` | `undefined` | Receives background refresh promises so serverless runtimes (Cloudflare Workers, Vercel, Next.js `unstable_after`) do not terminate refreshes early. |
@@ -229,10 +229,10 @@ class StampedeShield<T> {
 | Field | Type | Description |
 |---|---|---|
 | `value` | `T` | Resolved payload for this caller. |
-| `status` | `"fresh" \| "stale" \| "miss"` | Whether the response came from fresh cache, stale cache, or an upstream load. |
+| `status` | `"fresh" \| "stale" \| "miss"` | Whether the response came from fresh cache (including a successfully written refresh), stale cache, or an upstream load without a fresh cache result. |
 | `revalidated` | `boolean` | `true` when this call initiated an async SWR or XFetch background refresh. |
 | `shared` | `boolean` | `true` when multiple callers coalesced onto a cold/expired upstream flight. |
-| `coalescedCount` | `number` | Total callers attached to the upstream flight (`0` on cache hits). |
+| `coalescedCount` | `number` | Total callers attached to a foreground flight (`0` if none, including background refreshes). |
 | `cacheError` | `boolean` | `true` when a cache read or write failed and fell back via `onCacheError`. |
 
 <details>
