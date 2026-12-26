@@ -334,6 +334,47 @@ describe('flight-shield/http unit tests', () => {
     expect(await fastifyHandler({ method: 'POST', url: '/f' }, fastifyReply)).toEqual({ ok: true });
   });
 
+  it('regression #46: writes nothing once the response has ended or the client is gone', async () => {
+    const shield = new StampedeShield<string>();
+    const next = vi.fn();
+    const json = vi.fn();
+    const header = vi.fn();
+    for (const method of ['GET', 'POST']) {
+      for (const closedBy of ['end', 'disconnect']) {
+        const caller = new AbortController();
+        const raw = { writableEnded: false, on() {}, off() {} };
+        const close = async (): Promise<string> => {
+          if (closedBy === 'end') {
+            raw.writableEnded = true;
+          } else {
+            caller.abort(new Error('client gone'));
+          }
+          return 'value';
+        };
+        const req = { method, url: `/${closedBy}`, signal: caller.signal };
+        const expressRes = Object.assign(Object.create(raw) as typeof raw, { setHeader: header, json });
+        Object.defineProperty(expressRes, 'writableEnded', { get: () => raw.writableEnded });
+
+        await withExpressShield(shield, close, { key: `express:${closedBy}` })(req, expressRes, next);
+        raw.writableEnded = false;
+        const reply: FastifyReplyLike = { raw, header };
+        await expect(
+          withFastifyShield(shield, close, { key: `fastify:${closedBy}` })(req, reply),
+        ).resolves.toBeUndefined();
+      }
+    }
+    expect(json).not.toHaveBeenCalled();
+    expect(header).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('withFastifyShield still rejects when the handler fails for a connected client', async () => {
+    const handler = withFastifyShield(new StampedeShield<string>(), async () => { throw new Error('db down'); });
+    for (const method of ['GET', 'POST']) {
+      await expect(handler({ method, url: '/fail' }, { header() {} })).rejects.toThrow('db down');
+    }
+  });
+
   it('fails open when cache adapter errors and onCacheError is passed', async () => {
     const brokenCache: CacheAdapter<CachedResponseSnapshot> = {
       async get() { throw new Error('redis down'); },

@@ -344,7 +344,7 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
     expect(await res.json()).toEqual({ ok: true });
   });
 
-  it('rejects the Fastify caller with AbortError when its socket closes before the reply', async () => {
+  it.each(['GET', 'POST'])('regression #46: settles the Fastify %s handler without a value when its socket closes before the reply', async (method) => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const shield = new StampedeShield<string>();
@@ -353,23 +353,74 @@ describe('integration: flight-shield/http over real loopback HTTP', () => {
       return 'late';
     });
 
-    let failure: unknown;
+    let started = false;
+    let closed = false;
+    let outcome: unknown;
     const server = createServer((req, res) => {
+      started = true;
+      res.on('close', () => { closed = true; });
       handler(req, fastifyReply(res)).then(
-        (body) => res.end(body),
-        (error) => { failure = error; },
+        (value) => { outcome = { value }; },
+        (error: unknown) => { outcome = { error }; },
       );
     });
     const baseUrl = await listen(server);
     const ac = new AbortController();
-    const client = fetch(`${baseUrl}/slow`, { signal: ac.signal });
+    const client = fetch(`${baseUrl}/slow`, { method, signal: ac.signal });
     try {
-      await expect.poll(() => shield.getStats().misses, { timeout: 5_000 }).toBe(1);
+      await expect.poll(() => started, { timeout: 5_000 }).toBe(true);
       ac.abort();
       await expect(client).rejects.toMatchObject({ name: 'AbortError' });
-      await expect.poll(() => failure, { timeout: 5_000 }).toMatchObject({ name: 'AbortError' });
+      await expect.poll(() => closed, { timeout: 5_000 }).toBe(true);
+      release();
+      await expect.poll(() => outcome, { timeout: 5_000 }).toEqual({ value: undefined });
     } finally {
       release();
     }
+  });
+
+  it('regression #46: an Express POST handler can end the response itself or lose its client', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const errors: unknown[] = [];
+    let settled = 0;
+    let slowStarted = false;
+    let slowClosed = false;
+    const server = createServer((req, res) => {
+      if (req.url === '/slow') {
+        slowStarted = true;
+        res.on('close', () => { slowClosed = true; });
+      }
+      const handler = withExpressShield(new StampedeShield<string>(), async () => {
+        if (req.url === '/direct') {
+          res.end('sent by the handler');
+        } else {
+          await gate;
+        }
+        return 'ignored';
+      });
+      handler(req, res, (error) => { errors.push(error); }).then(
+        () => { settled += 1; },
+        (error: unknown) => { errors.push(error); },
+      );
+    });
+    const baseUrl = await listen(server);
+
+    const direct = await fetch(`${baseUrl}/direct`, { method: 'POST' });
+    expect(await direct.text()).toBe('sent by the handler');
+    await expect.poll(() => settled, { timeout: 5_000 }).toBe(1);
+
+    const ac = new AbortController();
+    const client = fetch(`${baseUrl}/slow`, { method: 'POST', signal: ac.signal });
+    try {
+      await expect.poll(() => slowStarted, { timeout: 5_000 }).toBe(true);
+      ac.abort();
+      await expect(client).rejects.toMatchObject({ name: 'AbortError' });
+      await expect.poll(() => slowClosed, { timeout: 5_000 }).toBe(true);
+    } finally {
+      release();
+    }
+    await expect.poll(() => settled, { timeout: 5_000 }).toBe(2);
+    expect(errors).toEqual([]);
   });
 });
