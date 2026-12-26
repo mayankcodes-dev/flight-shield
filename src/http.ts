@@ -793,6 +793,9 @@ export function withExpressShield<
       const method = (req.method ?? 'GET').toUpperCase();
       if (!allowedMethods.has(method)) {
         const value = await handler(req, signal);
+        if (res.writableEnded === true || signal.aborted) {
+          return;
+        }
         sendJson(value);
         return;
       }
@@ -832,7 +835,8 @@ export function withExpressShield<
  *
  * @remarks
  * Methods outside `options.methods` (default `GET`/`HEAD`) bypass caching and
- * invoke `handler` directly.
+ * invoke `handler` directly. When the client disconnects or the raw response has
+ * already ended, the wrapper resolves with `undefined`, so Fastify sends nothing.
  *
  * @param shield - `StampedeShield<T>` instance storing the route payload.
  * @param handler - Fastify route loader receiving `(req, signal)` and returning payload `T`.
@@ -865,10 +869,12 @@ export function withFastifyShield<
 
   return async (req: Req, reply: Reply): Promise<T> => {
     const { signal, cleanup } = attachCloseAbort(reply.raw, req.signal);
+    const isClosed = (): boolean => reply.raw?.writableEnded === true || signal.aborted;
     try {
       const method = (req.method ?? 'GET').toUpperCase();
       if (!allowedMethods.has(method)) {
-        return await handler(req, signal);
+        const value = await handler(req, signal);
+        return isClosed() ? (undefined as T) : value;
       }
 
       const key = resolveRequestKey(method, req.url ?? req.raw?.url ?? '/', options.key, req);
@@ -878,6 +884,10 @@ export function withFastifyShield<
         { ...baseShieldOptions, signal },
       );
 
+      if (isClosed()) {
+        return undefined as T;
+      }
+
       if (!debugHeaders) {
         reply.header(headerName, statusToHeader(result.status));
       } else {
@@ -886,6 +896,11 @@ export function withFastifyShield<
         }
       }
       return result.value;
+    } catch (error) {
+      if (signal.aborted) {
+        return undefined as T;
+      }
+      throw error;
     } finally {
       cleanup();
     }
