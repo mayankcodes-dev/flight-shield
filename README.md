@@ -624,6 +624,34 @@ function createLoaders(viewerTenantId: string) {
 }
 ```
 
+<details>
+<summary>Prisma — batch N+1 queries with BigInt IDs</summary>
+
+Create the loader once per request with the authenticated tenant ID. This example uses a Prisma `User` model with a `BigInt` ID and a `String` tenant ID.
+
+```ts
+import type { PrismaClient, User } from "@prisma/client";
+import { BatchFlight } from "flight-shield";
+
+function createUserLoader(prisma: PrismaClient, tenantId: string) {
+  return new BatchFlight<bigint, User>(
+    async (ids) => {
+      const rows = await prisma.user.findMany({
+        where: { tenantId, id: { in: [...ids] } },
+      });
+      return new Map(rows.map((user) => [user.id, user]));
+    },
+    { maxBatchSize: 50, maxConcurrentBatches: 2, maxWindowMs: 2 },
+  );
+}
+```
+
+Put the loader in your request context and call `context.users.load(userId)` from each resolver. The default key serializer handles `bigint` directly. The map matches rows to IDs regardless of database return order, and a missing ID rejects only its own load. For Drizzle, use the same pattern with `inArray(users.id, [...ids])` and a tenant filter in the query.
+
+Request scoping keeps queued and in-flight lookups from different tenants separate. The tenant filter also enforces that boundary in the database query. Share the Prisma client across requests and size `maxConcurrentBatches` with the database pool's connection limit in mind. This option caps concurrency per loader, so concurrent requests can still share and contend for the same pool.
+
+</details>
+
 ### HTTP upstream `AbortSignal` passthrough
 
 `SingleFlight`, `StampedeShield`, and `BatchFlight` pass an `AbortSignal` into loader callbacks so timeouts cancel underlying `fetch()` or driver queries cleanly:
