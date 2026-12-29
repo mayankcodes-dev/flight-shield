@@ -1,0 +1,50 @@
+[
+  {
+    "id": "root-relative",
+    "method": "get",
+    "url": "/items/42",
+    "expected": "GET:/items/42"
+  },
+  {
+    "id": "protocol-relative",
+    "method": "GET",
+    "url": "//EXAMPLE.org/list?b=2&a=1",
+    "expected": "GET://EXAMPLE.org/list?a=1&b=2"
+  },
+  {
+    "id": "three-slashes",
+    "method": "head",
+    "url": "///a/b?z=0&x=2",
+    "expected": "HEAD:///a/b?x=2&z=0"
+  },
+  {
+    "id": "absolute-case",
+    "method": "post",
+    "url": "HTTPS://EXAMPLE.org:443/a/../b?x=2#a",
+    "expected": "POST:https://example.org/b?x=2"
+  },
+  {
+    "id": "duplicate-names",
+    "method": "GET",
+    "url": "/list?tag=z&b=1&tag=a&tag=a",
+    "expected": "GET:/list?b=1&tag=a&tag=a&tag=z"
+  },
+  {
+    "id": "empty-and-escaped",
+    "method": "GET",
+    "url": "/list?q=two%20words&flag&x=%2b",
+    "expected": "GET:/list?flag=&q=two+words&x=%2B"
+  },
+  {
+    "id": "utf16-names",
+    "method": "GET",
+    "url": "/items?%EE%80%80=b&%F0%90%80%80=a",
+    "expected": "GET:/items?%F0%90%80%80=a&%EE%80%80=b"
+  },
+  {
+    "id": "utf16-values",
+    "method": "GET",
+    "url": "/items?x=%EE%80%80&x=%F0%90%80%80",
+    "expected": "GET:/items?x=%F0%90%80%80&x=%EE%80%80"
+  }
+]

@@ -1,0 +1,175 @@
+[
+  {
+    "id": "null",
+    "input": {
+      "type": "json",
+      "value": null
+    },
+    "expected": "null"
+  },
+  {
+    "id": "undefined",
+    "input": {
+      "type": "undefined"
+    },
+    "expected": "undefined"
+  },
+  {
+    "id": "boolean",
+    "input": {
+      "type": "json",
+      "value": false
+    },
+    "expected": "boolean:false"
+  },
+  {
+    "id": "zero",
+    "input": {
+      "type": "json",
+      "value": 0
+    },
+    "expected": "number:0"
+  },
+  {
+    "id": "negative-zero",
+    "input": {
+      "type": "number",
+      "value": "-0"
+    },
+    "expected": "number:-0"
+  },
+  {
+    "id": "nan",
+    "input": {
+      "type": "number",
+      "value": "NaN"
+    },
+    "expected": "number:NaN"
+  },
+  {
+    "id": "infinity",
+    "input": {
+      "type": "number",
+      "value": "Infinity"
+    },
+    "expected": "number:Infinity"
+  },
+  {
+    "id": "negative-infinity",
+    "input": {
+      "type": "number",
+      "value": "-Infinity"
+    },
+    "expected": "number:-Infinity"
+  },
+  {
+    "id": "string-not-number",
+    "input": {
+      "type": "json",
+      "value": "-0"
+    },
+    "expected": "string:\"-0\""
+  },
+  {
+    "id": "large-bigint",
+    "input": {
+      "type": "bigint",
+      "value": "9007199254740993"
+    },
+    "expected": "bigint:9007199254740993n"
+  },
+  {
+    "id": "sorted-keys",
+    "input": {
+      "type": "json",
+      "value": {
+        "z": 2,
+        "a": [
+          1,
+          "2"
+        ]
+      }
+    },
+    "expected": "object:{\"a\":array:[number:1,string:\"2\"],\"z\":number:2}"
+  },
+  {
+    "id": "sorted-keys-reversed",
+    "input": {
+      "type": "json",
+      "value": {
+        "a": [
+          1,
+          "2"
+        ],
+        "z": 2
+      }
+    },
+    "expected": "object:{\"a\":array:[number:1,string:\"2\"],\"z\":number:2}"
+  },
+  {
+    "id": "set-serialized-order",
+    "input": {
+      "type": "set",
+      "value": [
+        "2",
+        2,
+        10,
+        2
+      ]
+    },
+    "expected": "set:[number:10,number:2,string:\"2\"]"
+  },
+  {
+    "id": "map-serialized-order",
+    "input": {
+      "type": "map",
+      "value": [
+        [
+          "a",
+          false
+        ],
+        [
+          2,
+          "b"
+        ]
+      ]
+    },
+    "expected": "map:{number:2=>string:\"b\",string:\"a\"=>boolean:false}"
+  },
+  {
+    "id": "utc-date",
+    "input": {
+      "type": "date",
+      "value": "2025-02-03T04:05:06.007Z"
+    },
+    "expected": "date:\"2025-02-03T04:05:06.007Z\""
+  },
+  {
+    "id": "regexp-flags",
+    "input": {
+      "type": "regexp",
+      "source": "^a+$",
+      "flags": "ig"
+    },
+    "expected": "regexp:\"^a+$\"/\"gi\""
+  },
+  {
+    "id": "root-cycle",
+    "input": {
+      "type": "self",
+      "key": "self"
+    },
+    "expected": "object:{\"self\":ref:0}"
+  },
+  {
+    "id": "shared-child",
+    "input": {
+      "type": "shared",
+      "keys": [
+        "b",
+        "a"
+      ]
+    },
+    "expected": "object:{\"a\":object:{},\"b\":ref:1}"
+  }
+]

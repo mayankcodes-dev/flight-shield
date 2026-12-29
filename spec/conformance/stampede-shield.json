@@ -1,0 +1,182 @@
+[
+  {
+    "id": "cold-fresh-stale-expired",
+    "options": { "ttlMs": 100, "staleTtlMs": 50, "beta": 0 },
+    "steps": [
+      {
+        "op": "get",
+        "nowMs": 1000,
+        "randomValue": 0.5,
+        "load": "a",
+        "result": { "status": "miss", "value": "a", "revalidated": false },
+        "expectedWrite": { "value": "a", "expiry": 1100, "staleExpiry": 1150, "deltaMs": 1, "pxMs": 150 }
+      },
+      {
+        "op": "get",
+        "nowMs": 1099,
+        "randomValue": 0.5,
+        "load": "unused",
+        "result": { "status": "fresh", "value": "a", "revalidated": false },
+        "expectedWrite": null
+      },
+      {
+        "op": "get",
+        "nowMs": 1100,
+        "randomValue": 0.5,
+        "load": "b",
+        "result": { "status": "stale", "value": "a", "revalidated": true },
+        "expectedWrite": { "value": "b", "expiry": 1200, "staleExpiry": 1250, "deltaMs": 1, "pxMs": 150 }
+      },
+      {
+        "op": "get",
+        "nowMs": 1101,
+        "randomValue": 0.5,
+        "load": "unused",
+        "result": { "status": "fresh", "value": "b", "revalidated": false },
+        "expectedWrite": null
+      },
+      {
+        "op": "get",
+        "nowMs": 1250,
+        "randomValue": 0.5,
+        "load": "c",
+        "result": { "status": "miss", "value": "c", "revalidated": false },
+        "expectedWrite": { "value": "c", "expiry": 1350, "staleExpiry": 1400, "deltaMs": 1, "pxMs": 150 }
+      }
+    ]
+  },
+  {
+    "id": "soft-purge-remaining-lifetime",
+    "options": { "ttlMs": 100, "staleTtlMs": 50, "beta": 0 },
+    "steps": [
+      {
+        "op": "get",
+        "nowMs": 1000,
+        "randomValue": 0.5,
+        "load": "a",
+        "result": { "status": "miss", "value": "a", "revalidated": false },
+        "expectedWrite": { "value": "a", "expiry": 1100, "staleExpiry": 1150, "deltaMs": 1, "pxMs": 150 }
+      },
+      {
+        "op": "softPurge",
+        "nowMs": 1030,
+        "expectedWrite": { "value": "a", "expiry": 0, "staleExpiry": 1150, "deltaMs": 1, "pxMs": 120 }
+      },
+      {
+        "op": "get",
+        "nowMs": 1031,
+        "randomValue": 0.5,
+        "load": "b",
+        "result": { "status": "stale", "value": "a", "revalidated": true },
+        "expectedWrite": { "value": "b", "expiry": 1131, "staleExpiry": 1181, "deltaMs": 1, "pxMs": 150 }
+      },
+      {
+        "op": "get",
+        "nowMs": 1032,
+        "randomValue": 0.5,
+        "load": "unused",
+        "result": { "status": "fresh", "value": "b", "revalidated": false },
+        "expectedWrite": null
+      }
+    ]
+  },
+  {
+    "id": "xfetch-clamps-random-and-delta",
+    "options": { "ttlMs": 100, "staleTtlMs": 50, "beta": 1 },
+    "seed": { "value": "seed", "expiry": 1100, "staleExpiry": 1150, "deltaMs": 0 },
+    "steps": [
+      {
+        "op": "get",
+        "nowMs": 1063,
+        "randomValue": 0,
+        "load": "unused",
+        "result": { "status": "fresh", "value": "seed", "revalidated": false },
+        "expectedWrite": null
+      },
+      {
+        "op": "get",
+        "nowMs": 1064,
+        "randomValue": 0,
+        "load": "new",
+        "result": { "status": "fresh", "value": "seed", "revalidated": true },
+        "expectedWrite": { "value": "new", "expiry": 1164, "staleExpiry": 1214, "deltaMs": 1, "pxMs": 150 }
+      },
+      {
+        "op": "get",
+        "nowMs": 1065,
+        "randomValue": 0.5,
+        "load": "unused",
+        "result": { "status": "fresh", "value": "new", "revalidated": false },
+        "expectedWrite": null
+      }
+    ]
+  },
+  {
+    "id": "xfetch-equality",
+    "options": { "ttlMs": 100, "staleTtlMs": 50, "beta": 1 },
+    "seed": { "value": "seed", "expiry": 1100, "staleExpiry": 1150, "deltaMs": 5 },
+    "steps": [
+      {
+        "op": "get",
+        "nowMs": 1094,
+        "randomValue": 0.36787944117144233,
+        "load": "unused",
+        "result": { "status": "fresh", "value": "seed", "revalidated": false },
+        "expectedWrite": null
+      },
+      {
+        "op": "get",
+        "nowMs": 1095,
+        "randomValue": 0.36787944117144233,
+        "load": "new",
+        "result": { "status": "fresh", "value": "seed", "revalidated": true },
+        "expectedWrite": { "value": "new", "expiry": 1195, "staleExpiry": 1245, "deltaMs": 1, "pxMs": 150 }
+      }
+    ]
+  },
+  {
+    "id": "zero-beta-and-last-stale-millisecond",
+    "options": { "ttlMs": 100, "staleTtlMs": 50, "beta": 0 },
+    "seed": { "value": "seed", "expiry": 1100, "staleExpiry": 1150, "deltaMs": 5 },
+    "steps": [
+      {
+        "op": "get",
+        "nowMs": 1099,
+        "randomValue": 0,
+        "load": "unused",
+        "result": { "status": "fresh", "value": "seed", "revalidated": false },
+        "expectedWrite": null
+      },
+      {
+        "op": "get",
+        "nowMs": 1149,
+        "randomValue": 0,
+        "load": "new",
+        "result": { "status": "stale", "value": "seed", "revalidated": true },
+        "expectedWrite": { "value": "new", "expiry": 1249, "staleExpiry": 1299, "deltaMs": 1, "pxMs": 150 }
+      }
+    ]
+  },
+  {
+    "id": "no-stale-window",
+    "options": { "ttlMs": 100, "staleTtlMs": 0, "beta": 0 },
+    "steps": [
+      {
+        "op": "get",
+        "nowMs": 1000,
+        "randomValue": 0.5,
+        "load": "a",
+        "result": { "status": "miss", "value": "a", "revalidated": false },
+        "expectedWrite": { "value": "a", "expiry": 1100, "staleExpiry": 1100, "deltaMs": 1, "pxMs": 100 }
+      },
+      {
+        "op": "get",
+        "nowMs": 1100,
+        "randomValue": 0.5,
+        "load": "b",
+        "result": { "status": "miss", "value": "b", "revalidated": false },
+        "expectedWrite": { "value": "b", "expiry": 1200, "staleExpiry": 1200, "deltaMs": 1, "pxMs": 100 }
+      }
+    ]
+  }
+]
