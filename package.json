@@ -124,12 +124,14 @@
     "check:types": "node scripts/check-exports.mjs",
     "check:universal": "node scripts/check-universal.mjs",
     "smoke": "node scripts/runtime-smoke.mjs",
+    "smoke:workers": "npm run build && node scripts/workers-smoke.mjs",
     "prepublishOnly": "npm run typecheck && npm run build && npm run test && npm run check:exports && npm run check:universal"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
     "@types/node": "^26.6.6",
     "@vitest/coverage-v8": "^5.1.2",
+    "miniflare": "4.20260401.0",
     "mitata": "^1.0.34",
     "publint": "^0.3.25",
     "tsup": "^8.5.1",
