@@ -194,5 +194,22 @@ describe('utils', () => {
       // Flush a macrotask turn so Node's unhandledRejection check fires before test completion.
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
+
+    it('ignores late abort listener firing after settlement on non-standard signals', async () => {
+      let capturedAbort: (() => void) | undefined;
+      const customSignal = {
+        aborted: false,
+        reason: new Error('late'),
+        addEventListener(_ev: string, fn: () => void) {
+          capturedAbort = fn;
+        },
+        removeEventListener() {},
+      } as unknown as AbortSignal;
+
+      await expect(
+        raceWithAbort(Promise.resolve('ok'), customSignal, (s) => s.reason),
+      ).resolves.toBe('ok');
+      expect(() => capturedAbort?.()).not.toThrow();
+    });
   });
 });

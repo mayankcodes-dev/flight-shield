@@ -399,6 +399,7 @@ export class BatchFlight<K, V> {
     } finally {
       if (this.coalesceInFlight) {
         for (const entry of entries) {
+          /* v8 ignore next -- defensive guard: active coalesceInFlight entries remain owned until settled */
           if (this.inFlight.get(entry.serializedKey) === entry) {
             this.inFlight.delete(entry.serializedKey);
           }

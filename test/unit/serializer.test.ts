@@ -149,6 +149,19 @@ describe('serializeKey', () => {
     expect(serializeKey(new Uint8Array([1, 2]).buffer)).toBe(
       serializeKey(new Uint8Array([1, 2]).buffer),
     );
+
+    // Duplicate keys in URLSearchParams sort by value, and identical sortKeys in Map hit tie branch (0)
+    expect(serializeKey(new URLSearchParams('a=2&a=1'))).toBe(
+      serializeKey(new URLSearchParams('a=1&a=2')),
+    );
+    expect(
+      serializeKey(
+        new Map([
+          [{ x: 1 }, 'v'],
+          [{ x: 1 }, 'v'],
+        ]),
+      ),
+    ).toContain('map:{');
   });
 
   it('regression #48: distinguishes Error subclasses by name, message, cause, and custom fields', () => {
@@ -193,6 +206,11 @@ describe('serializeKey', () => {
       serializeKey(new Headers({ b: '2' })),
     );
     expect(serializeKey(new Headers({ a: '1' }))).toContain('headers:');
+
+    // Duplicate header names (e.g. set-cookie) sort deterministically by value
+    const h1 = new Headers([['set-cookie', 'b=2'], ['set-cookie', 'a=1']]);
+    const h2 = new Headers([['set-cookie', 'a=1'], ['set-cookie', 'b=2']]);
+    expect(serializeKey(h1)).toBe(serializeKey(h2));
   });
 
   it('regression #48: distinguishes boxed primitives by their value', () => {

@@ -461,38 +461,129 @@ describe('BatchFlight', () => {
       expect(() => new BatchFlight(async (keys: readonly number[]) => keys, { targetLatencyMs: badTarget })).toThrow(RangeError);
     }
 
-    let slow = false;
-    const batch = new BatchFlight<number, number>(
+    let nowMs = 0;
+    let deltaMs = 5;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    try {
+      const batch = new BatchFlight<number, number>(
+        async (keys) => {
+          nowMs += deltaMs;
+          return keys.map((k) => k * 2);
+        },
+        { maxBatchSize: 8, maxWindowMs: 0, targetLatencyMs: 15 },
+      );
+
+      // Initial AIMD ceiling starts conservatively at ceil(maxBatchSize / 4) = 2
+      expect(batch.effectiveMaxBatchSize).toBe(2);
+
+      // Fast full batch meeting SLO -> additive increase (+1 -> 3)
+      await expect(batch.loadMany([1, 2])).resolves.toEqual([2, 4]);
+      expect(batch.effectiveMaxBatchSize).toBe(3);
+
+      // Fast underfull batch (1 < 3) keeps current ceiling unchanged
+      await expect(batch.loadMany([10])).resolves.toEqual([20]);
+      expect(batch.effectiveMaxBatchSize).toBe(3);
+
+      // Slow batch exceeding targetLatencyMs -> multiplicative decrease (floor(3 * 0.5) = 1)
+      deltaMs = 40;
+      await expect(batch.loadMany([1, 2, 3])).resolves.toEqual([2, 4, 6]);
+      expect(batch.effectiveMaxBatchSize).toBe(1);
+
+      // Failing slow batch also backs off safely (clamped >= 1)
+      const failing = new BatchFlight<number, number>(
+        async () => {
+          nowMs += 30;
+          throw new Error('slow boom');
+        },
+        { maxBatchSize: 8, maxWindowMs: 0, targetLatencyMs: 10 },
+      );
+      await expect(failing.loadMany([1, 2])).rejects.toThrow('slow boom');
+      expect(failing.effectiveMaxBatchSize).toBe(1);
+    } finally {
+      perfSpy.mockRestore();
+    }
+  });
+
+  it('covers non-object batch responses, synchronous abort before dispatch, fallback abort reason, and coalesceInFlight clear()', async () => {
+    // null / primitive response triggers isReadonlyMap false branch cleanly
+    const nullBatch = new BatchFlight<number, string>(
+      async () => null as unknown as string[],
+      { maxWindowMs: 0 },
+    );
+    await expect(nullBatch.load(1)).rejects.toThrow('Batch loader must return an array or Map');
+
+    // clear() removes both FIFO waiting batches and pending window entries from inFlight map when coalesceInFlight is enabled
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const coalesceBatch = new BatchFlight<number, string>(
       async (keys) => {
-        if (slow) {
-          await new Promise((r) => setTimeout(r, 40));
+        if (keys.includes(1)) {
+          await firstGate;
         }
-        return keys.map((k) => k * 2);
+        return keys.map((k) => `v:${k}`);
       },
-      { maxBatchSize: 8, maxWindowMs: 20, targetLatencyMs: 15 },
+      { maxBatchSize: 1, maxConcurrentBatches: 1, maxWindowMs: 50, coalesceInFlight: true },
     );
+    const activeCall = coalesceBatch.load(1); // occupies active slot
+    const queuedCall = coalesceBatch.load(2); // sits in waiting FIFO queue
+    const pendingBatch = new BatchFlight<number, string>(
+      async (keys) => keys.map((k) => `p:${k}`),
+      { maxBatchSize: 5, maxWindowMs: 50, coalesceInFlight: true },
+    );
+    const pendingCall = pendingBatch.load(9); // sits in open pending window
+    expect(coalesceBatch.clear('stop')).toBe(1);
+    expect(pendingBatch.clear('stop')).toBe(1);
+    await expect(queuedCall).rejects.toBe('stop');
+    await expect(pendingCall).rejects.toBe('stop');
+    releaseFirst();
+    await expect(activeCall).resolves.toBe('v:1');
+    await expect(coalesceBatch.load(2)).resolves.toBe('v:2');
+    await expect(pendingBatch.load(9)).resolves.toBe('p:9');
 
-    // Initial AIMD ceiling starts conservatively at ceil(maxBatchSize / 4) = 2
-    expect(batch.effectiveMaxBatchSize).toBe(2);
+    // Sync timeout abort before microtask invokes batchFn skips batchFn and falls back when signal.reason is undefined
+    const origSetTimeout = globalThis.setTimeout;
+    let invoked = false;
+    const fakeController = {
+      signal: {
+        aborted: false,
+        reason: undefined as unknown,
+        listeners: [] as Array<() => void>,
+        addEventListener(_ev: string, fn: () => void) {
+          this.listeners.push(fn);
+        },
+        removeEventListener(_ev: string, fn: () => void) {
+          this.listeners = this.listeners.filter((l) => l !== fn);
+        },
+      },
+      abort() {
+        this.signal.aborted = true;
+        for (const fn of [...this.signal.listeners]) fn();
+      },
+    };
+    const acSpy = vi.spyOn(globalThis, 'AbortController').mockImplementation(
+      function () {
+        return fakeController as unknown as AbortController;
+      },
+    );
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+      if (ms === 0) {
+        fn();
+        return 1 as unknown as ReturnType<typeof setTimeout>;
+      }
+      return origSetTimeout(fn, ms);
+    }) as typeof setTimeout);
 
-    // Fast full batch meeting SLO -> additive increase (+1 -> 3)
-    await expect(batch.loadMany([1, 2])).resolves.toEqual([2, 4]);
-    expect(batch.effectiveMaxBatchSize).toBe(3);
-
-    // Slow batch exceeding targetLatencyMs -> multiplicative decrease (floor(3 * 0.5) = 1)
-    slow = true;
-    await expect(batch.loadMany([1, 2, 3])).resolves.toEqual([2, 4, 6]);
-    expect(batch.effectiveMaxBatchSize).toBe(1);
-
-    // Failing slow batch also backs off safely (clamped >= 1)
-    const failing = new BatchFlight<number, number>(
+    const abortedBatch = new BatchFlight<number, string>(
       async () => {
-        await new Promise((r) => setTimeout(r, 30));
-        throw new Error('slow boom');
+        invoked = true;
+        return ['never'];
       },
-      { maxBatchSize: 8, maxWindowMs: 10, targetLatencyMs: 10 },
+      { maxBatchSize: 1, timeoutMs: 0 },
     );
-    await expect(failing.loadMany([1, 2])).rejects.toThrow('slow boom');
-    expect(failing.effectiveMaxBatchSize).toBe(1);
+    await expect(abortedBatch.load(1)).rejects.toThrow('Batch operation aborted');
+    expect(invoked).toBe(false);
+    acSpy.mockRestore();
   });
 });

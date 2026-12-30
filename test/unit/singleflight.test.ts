@@ -470,4 +470,66 @@ describe('SingleFlight', () => {
       clearSpy.mockRestore();
     }
   });
+
+  it('handles AbortSignal stubs with undefined reason, sync abort, waiter rejection after timeout, and late waiter timers', async () => {
+    const sf = new SingleFlight();
+    const callerSignal = {
+      aborted: true,
+      reason: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as AbortSignal;
+    await expect(sf.do('caller-no-reason', async () => 'x', { signal: callerSignal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+
+    const listeners: Array<() => void> = [];
+    const fakeController = {
+      signal: {
+        aborted: false,
+        reason: undefined as unknown,
+        addEventListener(_ev: string, fn: () => void) {
+          listeners.push(fn);
+          // Simulate signal aborting synchronously during listener registration
+          fakeController.signal.aborted = true;
+        },
+        removeEventListener() {},
+      },
+      abort() {
+        fakeController.signal.aborted = true;
+        for (const fn of [...listeners]) fn();
+      },
+    };
+    vi.spyOn(globalThis, 'AbortController').mockImplementationOnce(
+      function () {
+        return fakeController as unknown as AbortController;
+      },
+    );
+
+    await expect(sf.do('entry-sync-abort', async () => 'never')).rejects.toThrow('The flight was aborted');
+    expect(sf.inFlightCount).toBe(0);
+
+    // Timed-out coalesced waiter ignores subsequent rejection of the shared flight
+    let rejectShared!: (reason: unknown) => void;
+    const rejectingGate = new Promise<string>((_resolve, reject) => {
+      rejectShared = reject;
+    });
+    const failingLeader = sf.do('late-reject', () => rejectingGate);
+    const timedOutWaiter = sf.do('late-reject', async () => 'unused', { timeoutMs: 5 });
+    await expect(timedOutWaiter).rejects.toMatchObject({ name: 'TimeoutError' });
+    rejectShared(new Error('upstream failed later'));
+    await expect(failingLeader).rejects.toThrow('upstream failed later');
+
+    // Late waiter timer callback after settlement is a safe no-op
+    let finishEarly!: (value: string) => void;
+    const earlyGate = new Promise<string>((resolve) => {
+      finishEarly = resolve;
+    });
+    const earlyLeader = sf.do('late-timer', () => earlyGate);
+    vi.spyOn(globalThis, 'clearTimeout').mockImplementationOnce(() => {});
+    const fastWaiter = sf.do('late-timer', async () => 'unused', { timeoutMs: 10 });
+    finishEarly('fast');
+    await expect(Promise.all([earlyLeader, fastWaiter])).resolves.toEqual(['fast', 'fast']);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
 });
