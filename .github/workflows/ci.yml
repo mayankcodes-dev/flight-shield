@@ -50,3 +50,13 @@ jobs:
 
       - name: Validate ESM/CJS type parity
         run: npm run check:types
+
+      - name: Validate universal runtime bundle
+        run: npm run check:universal
+
+      - name: Run edge runtime smoke suite
+        run: npm run smoke
+
+      - name: Run Cloudflare Workers smoke test
+        if: matrix.node-version == 24
+        run: npm run smoke:workers

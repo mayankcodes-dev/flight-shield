@@ -55,7 +55,7 @@ npm run smoke:workers    # build ESM and run the local Cloudflare Workers smoke 
 npm run bench            # mitata benchmarks
 ```
 
-`npm run smoke:workers` uses Miniflare and its local workerd binary (Node 20.18.1+ on a supported platform). It checks coalescing, UTF-8 snapshot sizing, and stale-while-revalidate after a soft purge with `nodejs_compat` disabled. No Cloudflare account or deployment is needed.
+`npm run smoke:workers` uses Miniflare and its local workerd binary (Node 22.19+ on a supported platform). It checks coalescing, UTF-8 snapshot sizing, and stale-while-revalidate after a soft purge with `nodejs_compat` disabled. No Cloudflare account or deployment is needed.
 
 All checks must pass before a PR is merged. The `prepublishOnly` script runs
 `typecheck`, `build`, `test`, and `check:exports` automatically on `npm publish`.
