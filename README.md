@@ -667,6 +667,85 @@ const payload = await singleFlight.do(
 </details>
 
 <details>
+<summary>Migrating from <code>dataloader</code> to <code>BatchFlight</code></summary>
+
+`BatchFlight` covers the batching half of `dataloader`: keys queued inside a
+window are deduplicated and handed to one batch function. The batch function
+receives `(keys, signal)` — an `AbortSignal` `dataloader` does not pass — and
+returns either an array aligned one-for-one with `keys` or a
+`Map<K, V | Error>`, so a missing row rejects only its own `load()`.
+
+```ts
+import { BatchFlight } from "flight-shield";
+
+// dataloader
+// const userLoader = new DataLoader<number, User>(
+//   async (ids) => {
+//     const rows = await db.getUsers(ids);
+//     const byId = new Map(rows.map((u) => [u.id, u]));
+//     return ids.map((id) => byId.get(id) ?? new Error(`user ${id} not found`));
+//   },
+//   { maxBatchSize: 100, cacheKeyFn: (id) => String(id) },
+// );
+
+// flight-shield
+const userLoader = new BatchFlight<number, User>(
+  async (ids, signal) => {
+    const rows = await db.getUsers(ids, signal);
+    return new Map(rows.map((u) => [u.id, u]));
+  },
+  {
+    maxBatchSize: 100, // flush as soon as 100 unique keys are queued (default 50)
+    maxWindowMs: 10, // ...or after this long, whichever comes first (default 10)
+    maxConcurrentBatches: 4, // FIFO cap on unsettled batch calls (default unbounded)
+    timeoutMs: 2_000, // abort the batch function's signal after this long
+    keySerializer: (id) => String(id), // defaults to the canonical serializeKey()
+  },
+);
+
+const user = await userLoader.load(42);
+const results = await userLoader.loadMany([1, 2, 3]); // Array<User | Error>, per-key errors preserved
+userLoader.flush(); // dispatch queued keys now instead of waiting for maxWindowMs
+userLoader.clear(); // reject pending (not in-flight) callers; returns how many were cleared
+console.log(userLoader.pendingCount); // queued keys not yet dispatched
+```
+
+| `dataloader` | `flight-shield` (`BatchFlight`) | Notes |
+| --- | --- | --- |
+| `new DataLoader(fn, { maxBatchSize })` | `new BatchFlight(fn, { maxBatchSize, maxWindowMs })` | `fn(keys, signal)` receives an `AbortSignal` |
+| `loader.load(key)` / `loader.loadMany(keys)` | `batch.load(key)` / `batch.loadMany(keys)` | `loadMany` returns `Array<V \| Error>` preserving per-key errors |
+| `batchScheduleFn` | `maxWindowMs` + `flush()` | `flush(): void` drains immediately without awaiting the batch function |
+| `cacheKeyFn` | `keySerializer` | Defaults to the canonical `serializeKey()` |
+| `loader.clearAll()` | `batch.clear(reason?)` | Cancels the queued timer and rejects *pending* (not in-flight) callers |
+| *(manual concurrency cap)* | `maxConcurrentBatches` | FIFO cap prevents bursts from opening unbounded DB queries |
+| Per-request memoization cache | Pair with `StampedeShield` (below) | `BatchFlight` does **not** memoize resolved values across separate calls |
+
+> **No cross-call memoization:** unlike `dataloader`'s per-instance cache,
+> `BatchFlight` coalesces and batches within a window only. Calling
+> `load(42)` again after the first call resolves queues a fresh batch. If you
+> want resolved values cached across calls, put a `StampedeShield` in front:
+
+```ts
+import { BatchFlight, MemoryCacheAdapter, StampedeShield } from "flight-shield";
+
+const shield = new StampedeShield<User>(new MemoryCacheAdapter());
+
+function loadUser(id: number): Promise<User> {
+  return shield.getOrSet(`user:${id}`, () => userLoader.load(id), {
+    ttlMs: 30_000,
+    staleTtlMs: 120_000,
+  });
+}
+```
+
+Create the loader per request when the batch function depends on request
+auth or tenant context, so queued keys from different callers never share a
+query (see the GraphQL recipe above). A shared loader is fine only when every
+caller may see the same rows.
+
+</details>
+
+<details>
 <summary>Comparison, XFetch tuning, module formats, and FAQ</summary>
 
 ### Choosing a primitive
