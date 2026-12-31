@@ -516,6 +516,84 @@ export default {
 };
 ```
 
+<details>
+<summary>Next.js App Router — <code>after()</code> as <code>waitUntil</code>, and <code>softPurge()</code> from a Server Action</summary>
+
+On serverless platforms the function can freeze as soon as the `Response` is
+sent, which would drop the background SWR refresh `withWebShield` starts
+after serving a stale snapshot. Next.js `after()` (stable in Next 15;
+`unstable_after` in earlier 15 canaries) keeps the function alive for that
+work, so pass it as `waitUntil`. Keep one shared shield singleton so the
+route handler and the mutating Server Action purge the same cache:
+
+```ts
+// lib/product-shield.ts
+import { MemoryCacheAdapter, StampedeShield } from "flight-shield";
+import type { CachedResponseSnapshot } from "flight-shield/http";
+
+// For multiple instances, swap MemoryCacheAdapter for
+// TieredCacheAdapter + Redis so every pod shares the cache.
+export const productHttpShield = new StampedeShield<CachedResponseSnapshot>(
+  new MemoryCacheAdapter({ maxBytes: 16 * 1024 * 1024 }),
+);
+
+// One explicit key per product, used by both the GET route and the purge.
+export const productKey = (id: string) => `product:${id}`;
+```
+
+```ts
+// app/api/products/[id]/route.ts
+import { after } from "next/server";
+import { withWebShield } from "flight-shield/http";
+import { productHttpShield, productKey } from "@/lib/product-shield";
+
+export const GET = withWebShield(
+  productHttpShield,
+  async (req, { params }: { params: Promise<{ id: string }> }) => {
+    const { id } = await params;
+    const product = await db.getProduct(id);
+    return Response.json(product);
+  },
+  {
+    ttlMs: 30_000,
+    staleTtlMs: 120_000,
+    // Keep the background refresh alive after the response is sent.
+    waitUntil: (promise) => after(() => promise),
+    // Explicit key: the Server Action below purges exactly this string.
+    key: (req) => productKey(new URL(req.url).pathname.split("/").pop()!),
+  },
+);
+```
+
+```ts
+// app/products/actions.ts
+"use server";
+
+import { productHttpShield, productKey } from "@/lib/product-shield";
+
+export async function updateProduct(id: string, patch: ProductPatch) {
+  await db.updateProduct(id, patch);
+  // After the write commits: the next GET serves the stale snapshot
+  // immediately and refreshes it in the background, instead of every
+  // concurrent reader blocking on a cold miss.
+  await productHttpShield.softPurge(productKey(id));
+}
+```
+
+A `PATCH` Route Handler works the same way: write first, then
+`await productHttpShield.softPurge(productKey(id))` before responding.
+
+> **The purge key must match the cache key.** With the explicit `key` above,
+> purge `productKey(id)`. If you omit `key`, `withWebShield` uses
+> `defaultHttpKey(request)` — `GET:<origin><pathname>?<sorted query>` — so
+> the purge must reproduce that exact string, origin included. That breaks
+> silently when preview and production hostnames differ, which is why this
+> recipe uses an explicit route key. `softPurge()` on a key that was never
+> cached is a no-op, so a mismatched key fails quietly: the stale entry
+> simply lives out its `staleTtlMs`.
+
+</details>
+
 ### Hono (`withHonoShield`)
 
 ```ts
