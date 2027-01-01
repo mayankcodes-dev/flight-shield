@@ -289,6 +289,50 @@ flight size of two. Keep cache keys and user IDs out of the metric labels.
 
 </details>
 
+<details>
+<summary>OpenTelemetry tracing for coalesced callers and cache reads</summary>
+
+Install `@opentelemetry/api` in your application and configure your tracer provider as usual.
+These helpers add low-cardinality attributes to a span and return the original value.
+
+```js
+import { trace } from '@opentelemetry/api';
+
+const tracer = trace.getTracer('flight-shield');
+
+export function traceFlight(result) {
+  const span = tracer.startSpan('singleflight.do');
+  span.setAttributes({
+    'flight.shared': result.shared,
+    'flight.coalesced_count': result.coalescedCount,
+  });
+  span.end();
+  return result.value;
+}
+
+export function traceCache(result) {
+  const span = tracer.startSpan('stampede-shield.get_or_set');
+  span.setAttributes({
+    'cache.status': result.status,
+    'cache.revalidated': result.revalidated,
+    'cache.shared': result.shared,
+    'cache.coalesced_count': result.coalescedCount,
+    'cache.error': result.cacheError,
+  });
+  span.end();
+  return result.value;
+}
+
+// At the call site:
+// traceFlight(await singleFlight.doWithMeta(key, load));
+// traceCache(await shield.getOrSetWithMeta(key, load, { ttlMs: 60_000 }));
+```
+
+Keep cache keys and user IDs out of span names and attributes: they are
+high-cardinality values and can explode your trace storage and query costs.
+
+</details>
+
 ### Read state machine (`getOrSet`)
 
 | Cache state | Condition (`now = Date.now()`) | Caller response | Upstream loader work |
